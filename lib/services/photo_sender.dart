@@ -127,6 +127,7 @@ class PhotoSession {
         final me = PbAuthService().currentProfile();
         final created = await MemoryRepository().add(
           groupId: group,
+          active: active,
           authorName: (me?['displayName'] as String?) ?? '',
           authorAvatar: (me?['avatarUrl'] as String?) ?? '',
           type: video ? MemoryType.video : MemoryType.photo,

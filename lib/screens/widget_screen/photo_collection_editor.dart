@@ -173,6 +173,7 @@ final class WidgetPhotoEditor {
     final me = PbAuthService().currentProfile();
     final entry = await MemoryRepository().add(
       groupId: session.audience.group,
+      active: session.active,
       authorName: me?['displayName'] as String? ?? '',
       authorAvatar: me?['avatarUrl'] as String? ?? '',
       type: MemoryType.photo,
