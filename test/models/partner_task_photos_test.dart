@@ -57,6 +57,11 @@ void main() {
     );
   });
 
+  test('капсула без даты не даёт случайно открыть фото на рабочем столе', () {
+    final capsule = _m('capsule')..sealed = true;
+    expect(partnerTaskPhotos([capsule], partnerUid: 'p'), isEmpty);
+  });
+
   test('отправленное партнёром идёт первым, повторы схлопываются', () {
     expect(mergePartnerCarousel(['a', 'b'], ['b', 'c']), ['a', 'b', 'c']);
     expect(

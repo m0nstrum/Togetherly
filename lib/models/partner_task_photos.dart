@@ -1,4 +1,5 @@
 import 'memory.dart';
+import 'memory_photos.dart' show canShowWidgetPhoto;
 
 /// Фото из заданий дня в виджете «Фото партнёра» (обращение 197, 28.09.2026).
 ///
@@ -33,8 +34,7 @@ List<String> partnerTaskPhotos(
   for (final m in sorted) {
     if (m.authorUid != partnerUid) continue;
     if ((m.dailyTaskId ?? '').isEmpty) continue;
-    if (m.type != MemoryType.photo) continue;
-    if (m.isSecret || m.isAdult || m.sealedNow(now)) continue;
+    if (!canShowWidgetPhoto(m, now: now)) continue;
     final urls = (m.imageUrls != null && m.imageUrls!.isNotEmpty)
         ? m.imageUrls!
         : [if ((m.imageUrl ?? '').isNotEmpty) m.imageUrl!];

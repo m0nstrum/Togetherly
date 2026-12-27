@@ -18,6 +18,30 @@ Memory _photo(String id, {String? url, List<String>? urls, String? caption}) =>
     );
 
 void main() {
+  test('секретная запись не показывает подпись и обложку в выборе', () {
+    final secret = _photo('1', url: 'a', urls: ['a', 'b'], caption: 'Личное')
+      ..isSecret = true;
+    final visible = _photo('2', url: 'c', caption: 'Парк');
+    final photos = photosFromMemories([secret, visible]);
+    expect(photos, [(url: 'c', caption: 'Парк')]);
+  });
+
+  test('капсула появляется только со времени открытия', () {
+    final now = DateTime.utc(2026, 12, 31, 12);
+    final capsule = _photo('1', url: 'a', urls: ['a', 'b'])
+      ..sealed = true
+      ..openAt = now;
+    final before = now.subtract(const Duration(microseconds: 1));
+    expect(photosFromMemories([capsule], now: before), isEmpty);
+    final opened = photosFromMemories([capsule], now: now);
+    expect(opened.map((p) => p.url), ['a', 'b']);
+    capsule.openAt = null;
+    expect(photosFromMemories([capsule], now: now), isEmpty);
+    capsule.openAt = now;
+    capsule.isSecret = true;
+    expect(photosFromMemories([capsule], now: now), isEmpty);
+  });
+
   test('берём и обложку, и остальные кадры записи', () {
     final out = photosFromMemories([
       _photo('1', url: 'a.jpg', urls: ['a.jpg', 'b.jpg'], caption: 'Прогулка'),
