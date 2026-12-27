@@ -90,8 +90,9 @@ class MovieSearchService {
             headers: {'Authorization': token, 'accept': 'application/json'},
           )
           .timeout(_serverTimeout);
-    } catch (e) {
-      debugPrint('[MovieSearch] сервер не ответил: $e');
+    } catch (_) {
+      // ClientException includes the URL and the user's search query.
+      debugPrint('[MovieSearch] сервер не ответил');
       return null;
     }
     // Слишком часто ищет — лимит на человека; 503 с `quota` — Викиданные не
@@ -109,8 +110,8 @@ class MovieSearchService {
     }
     try {
       return _parseDocs(resp);
-    } catch (e) {
-      debugPrint('[MovieSearch] ответ сервера не разобрался: $e');
+    } catch (_) {
+      debugPrint('[MovieSearch] ответ сервера не разобрался');
       return null;
     }
   }
@@ -151,7 +152,6 @@ class MovieSearchService {
       'limit': '25',
       'query': q,
     });
-    debugPrint('[MovieSearch] GET $uri');
     try {
       final resp = await c
           .get(
@@ -184,9 +184,8 @@ class MovieSearchService {
       rethrow;
     } on TimeoutException {
       throw const MovieSearchException(message: 'timeout');
-    } catch (e, st) {
-      debugPrint('[MovieSearch] error: $e\n$st');
-      throw MovieSearchException(message: e.toString());
+    } catch (_) {
+      throw const MovieSearchException(message: 'search failed');
     }
   }
 }

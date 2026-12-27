@@ -7,6 +7,7 @@
 // идёт в poiskkino само, как раньше.
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -67,6 +68,26 @@ MockClient _client(_Calls calls, http.Response Function(Uri) server) =>
     });
 
 void main() {
+  test('сетевая ошибка не попадает в лог вместе с названием фильма', () async {
+    final old = debugPrint;
+    final logs = <String>[];
+    debugPrint = (String? message, {int? wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = old);
+    try {
+      await MovieSearchService.searchWith(
+        'PRIVATE_SEARCH_TEST',
+        base: _base,
+        token: 'test',
+        lang: 'ru',
+        client: MockClient(
+          (req) async => throw http.ClientException('offline', req.url),
+        ),
+      );
+    } on MovieSearchException catch (error) {
+      expect(error.toString(), isNot(contains('PRIVATE_SEARCH_TEST')));
+    }
+    expect(logs.join(), isNot(contains('PRIVATE_SEARCH_TEST')));
+  });
   group('свой сервер', () {
     test('ответ сервера читается прежним разбором', () async {
       final calls = _Calls();

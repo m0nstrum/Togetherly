@@ -5,6 +5,8 @@ import 'package:love_app/fork/movies/movie_choices.dart';
 import 'package:love_app/fork/movies/movie_swipes.dart';
 import 'package:love_app/services/movie_search_service.dart';
 
+import '../support/movie_fixture.dart';
+
 const group = 'pairaaaaaaaaaaa',
     me = 'aliceaaaaaaaaaa',
     partner = 'bobbbbbbbbbbbbb';
@@ -16,58 +18,9 @@ const result = MovieResult(
 );
 final film = ForkMovieCard.fromResult(result);
 
-class Memory implements ForkMovieRepository {
-  final changes = StreamController<void>.broadcast();
-  List<ForkMovieChoice?> rows = [];
-  bool failing = false;
-  Completer<void>? acknowledgement;
-  Completer<List<ForkMovieChoice?>>? delayedRead;
-  int reads = 0, writes = 0;
-  @override
-  Future<List<ForkMovieChoice?>> list(String group) async {
-    reads++;
-    final delayed = delayedRead;
-    delayedRead = null;
-    return delayed == null ? List.of(rows) : await delayed.future;
-  }
-
-  @override
-  Future<ForkMovieChoice> propose(String group, ForkMovieCard movie) async {
-    final existing = rows.whereType<ForkMovieChoice>().where(
-      (row) => row.author == me && row.movie.key == movie.key,
-    );
-    return existing.isNotEmpty ? existing.first : vote(group, movie, null);
-  }
-
-  @override
-  Future<ForkMovieChoice> vote(
-    String group,
-    ForkMovieCard movie,
-    bool? value,
-  ) async {
-    writes++;
-    if (acknowledgement != null) await acknowledgement!.future;
-    if (failing) throw StateError('offline');
-    rows.removeWhere((row) => row?.author == me && row?.movie.key == movie.key);
-    final choice = ForkMovieChoice(
-      id: 'mine',
-      author: me,
-      tag: 'opaque',
-      movie: movie,
-      vote: value,
-      created: DateTime.utc(2026),
-    );
-    rows.insert(0, choice);
-    return choice;
-  }
-
-  @override
-  Stream<void> watch(String group) => changes.stream;
-}
-
 void main() {
-  late Memory repository;
-  setUp(() => repository = Memory());
+  late MovieMemory repository;
+  setUp(() => repository = MovieMemory(me: me));
   tearDown(() async => repository.changes.close());
   Future<void> show(WidgetTester tester, {double scale = 1}) async {
     await tester.pumpWidget(

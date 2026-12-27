@@ -188,6 +188,8 @@ flutter:
     # fork: E2E — список слов BIP39 и словарь утёкших паролей (docs/E2E.md §7).
     - assets/fork/bip39_english.txt
     - assets/fork/leaked_passwords.bloom
+    # CC0, без постеров. Сборка перед выпуском — tool/fork/build_movie_catalog.py.
+    - assets/fork/movies/catalog.json.gz
     # Карта «Где мы»: базовый стиль подложки и контуры суши для глобуса
     # (tool/gen_map_assets.py).
     - assets/map/

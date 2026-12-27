@@ -3,6 +3,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:pocketbase/pocketbase.dart';
 import '../../services/centrifugo_service.dart';
 import '../../services/movie_search_service.dart';
@@ -11,6 +12,7 @@ import '../e2e/crypto.dart' show utf8Bytes;
 import '../e2e/e2e_service.dart' show PairE2EStatus;
 import '../e2e/fork_e2e.dart';
 import '../e2e/record_codec.dart';
+import '../realtime/subscribed_stream.dart';
 
 String? _text(Object? value, int max) =>
     value is String && value.trim().isNotEmpty
@@ -90,11 +92,15 @@ class ForkMovieChoice {
     required this.movie,
     required this.vote,
     this.created,
+    this.manual,
+    this.updated,
   });
   final String id, author, tag;
   final ForkMovieCard movie;
   final bool? vote;
-  final DateTime? created;
+  final DateTime? created, updated;
+  final bool? manual;
+  bool get proposed => manual ?? vote == null;
   static ForkMovieChoice? parse(RecordModel record) {
     final state = record.data['state'];
     final author = record.data['author_uid'], group = record.data['group_id'];
@@ -122,7 +128,10 @@ class ForkMovieChoice {
       tag: record.getStringValue('movie_tag'),
       movie: movie,
       vote: state['vote'] == 0 ? null : state['vote'] == 1,
+      // Pre-catalog rows could only originate from a manually added film.
+      manual: state['manual'] == null || state['manual'] == 1,
       created: DateTime.tryParse(record.getStringValue('created')),
+      updated: DateTime.tryParse(record.getStringValue('updated')),
     );
   }
 }
@@ -133,6 +142,7 @@ class ForkMoviePicks {
       if (choice.author != me && choice.author != partner) continue;
       final key = choice.movie.key;
       movies.putIfAbsent(key, () => choice.movie);
+      if (choice.proposed) proposals.add(key);
       // The repository returns newest updates first; preserve that decision.
       votes
           .putIfAbsent(key, () => {})
@@ -143,6 +153,11 @@ class ForkMoviePicks {
   }
   final String me, partner;
   final movies = <String, ForkMovieCard>{};
+  final proposals = <String>{};
+
+  /// A private vote by the other person does not announce a proposal.
+  bool visible(String key) =>
+      proposals.contains(key) || votes[key]?.containsKey(me) == true;
   final votes = <String, Map<String, bool?>>{};
   final first = <String, int>{};
   List<ForkMovieCard> get all => movies.values.toList()
@@ -151,8 +166,9 @@ class ForkMoviePicks {
           ? (first[a.key] ?? 0).compareTo(first[b.key] ?? 0)
           : a.key.compareTo(b.key),
     );
-  List<ForkMovieCard> get pending =>
-      all.where((movie) => votes[movie.key]?[me] == null).toList();
+  List<ForkMovieCard> get pending => all
+      .where((movie) => visible(movie.key) && votes[movie.key]?[me] == null)
+      .toList();
   List<ForkMovieCard> get matches => all
       .where(
         (movie) =>
@@ -162,10 +178,14 @@ class ForkMoviePicks {
 }
 
 abstract interface class ForkMovieRepository {
+  /// Only available locally for a readable pair. Never a public group ID.
+  Future<int?> deckSeed(String group);
   Future<List<ForkMovieChoice?>> list(String group);
   Future<ForkMovieChoice> propose(String group, ForkMovieCard movie);
   Future<ForkMovieChoice> vote(String group, ForkMovieCard movie, bool? value);
-  Stream<void> watch(String group);
+
+  /// Verified, decrypted upserts. A null event requires a new snapshot.
+  Stream<ForkMovieChoice?> watch(String group);
 }
 
 class ForkMovieChoices implements ForkMovieRepository {
@@ -191,6 +211,25 @@ class ForkMovieChoices implements ForkMovieRepository {
   );
 
   @override
+  Future<int?> deckSeed(String group) async {
+    final owner = uid();
+    final c = await codec();
+    final key = c?.keys.currentKey(group);
+    if (owner.isEmpty ||
+        owner != uid() ||
+        !canWrite(group) ||
+        c?.crypto == null ||
+        key == null) {
+      return null;
+    }
+    final bytes = c!.crypto!.hash(
+      utf8Bytes('movie-deck-v1/$group'),
+      key: key.key,
+    );
+    return ByteData.sublistView(bytes).getUint32(0);
+  }
+
+  @override
   Future<List<ForkMovieChoice?>> list(String group) async =>
       (await pb
               .collection(collection)
@@ -209,6 +248,57 @@ class ForkMovieChoices implements ForkMovieRepository {
     ForkMovieCard movie,
     bool? value,
   ) => _write(group, movie, value);
+
+  Future<ForkMovieChoice?> _owned(
+    String group,
+    String author,
+    String key,
+    String tag,
+    int epoch,
+  ) async {
+    final collectionRef = pb.collection(collection);
+    if (epoch == 1) {
+      // The collection's unique index has exactly these three columns.
+      final page = await collectionRef.getList(
+        filter: pb.filter(
+          'group_id = {:group} && author_uid = {:author} && movie_tag = {:tag}',
+          {'group': group, 'author': author, 'tag': tag},
+        ),
+        perPage: 1,
+        skipTotal: true,
+      );
+      if (page.items.isEmpty) return null;
+      final record = page.items.single;
+      final previous = ForkMovieChoice.parse(record);
+      if (record.getStringValue('group_id') != group ||
+          previous == null ||
+          previous.author != author ||
+          previous.movie.key != key ||
+          previous.tag != tag) {
+        throw StateError('Unreadable choice response');
+      }
+      return previous;
+    }
+    // A choice from an earlier key epoch retains its original tag. Look
+    // through this person's older choices before attempting to create one.
+    final mine = await collectionRef.getFullList(
+      filter: pb.filter('group_id = {:group} && author_uid = {:author}', {
+        'group': group,
+        'author': author,
+      }),
+      sort: '-updated',
+    );
+    for (final record in mine) {
+      final previous = ForkMovieChoice.parse(record);
+      if (record.getStringValue('group_id') == group &&
+          previous?.author == author &&
+          previous?.movie.key == key) {
+        return previous;
+      }
+    }
+    return null;
+  }
+
   Future<ForkMovieChoice> _write(
     String group,
     ForkMovieCard movie,
@@ -221,26 +311,23 @@ class ForkMovieChoices implements ForkMovieRepository {
     if (me.isEmpty || !canWrite(group) || c?.crypto == null || key == null) {
       throw E2ENoKeyError(collection);
     }
-    final choices = await list(group);
-    ForkMovieChoice? mine;
-    for (final choice in choices) {
-      if (choice?.author == me && choice?.movie.key == movie.key) {
-        mine = choice;
-        break;
+    void checkSession() {
+      if (uid() != me ||
+          !canWrite(group) ||
+          c!.keys.currentKey(group)?.keyId != key.keyId) {
+        throw StateError('Session changed');
       }
     }
-    if (uid() != me || !canWrite(group)) throw StateError('Session changed');
+
+    checkSession();
+    final tag = c!.crypto!
+        .hash(utf8Bytes('movie-choice-v1/$group/${movie.key}'), key: key.key)
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final mine = await _owned(group, me, movie.key, tag, key.epoch);
+    checkSession();
     if (proposing && mine != null) return mine;
-    final tag =
-        mine?.tag ??
-        c!.crypto!
-            .hash(
-              utf8Bytes('movie-choice-v1/$group/${movie.key}'),
-              key: key.key,
-            )
-            .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-            .join();
-    Map<String, dynamic> body(String tag) => {
+    Map<String, dynamic> body(String tag, {bool? manual}) => {
       'group_id': group,
       'author_uid': me,
       'movie_tag': tag,
@@ -249,6 +336,7 @@ class ForkMovieChoices implements ForkMovieRepository {
         'group': group,
         'key': movie.key,
         'movie': movie.data,
+        'manual': (manual ?? mine?.proposed ?? proposing) ? 1 : 0,
         // One digit in every state: ciphertext length must not reveal no vs yes.
         'vote': value == null
             ? 0
@@ -267,43 +355,49 @@ class ForkMovieChoices implements ForkMovieRepository {
         saved = await pb.collection(collection).create(body: body(tag));
       } on ClientException catch (error) {
         if (error.statusCode != 400) rethrow;
-        final existing = (await list(group))
-            .whereType<ForkMovieChoice>()
-            .where(
-              (choice) => choice.author == me && choice.movie.key == movie.key,
-            )
-            .toList();
-        if (existing.isEmpty) rethrow;
-        if (proposing) return existing.first;
-        if (uid() != me || !canWrite(group)) {
-          throw StateError('Session changed');
-        }
+        checkSession();
+        final existing = await _owned(group, me, movie.key, tag, key.epoch);
+        checkSession();
+        if (existing == null) rethrow;
+        if (proposing) return existing;
         saved = await pb
             .collection(collection)
-            .update(existing.first.id, body: body(existing.first.tag));
+            .update(
+              existing.id,
+              body: body(existing.tag, manual: existing.proposed),
+            );
       }
     }
-    return ForkMovieChoice.parse(saved) ??
-        (throw StateError('Unreadable choice response'));
+    checkSession();
+    final decoded = ForkMovieChoice.parse(saved);
+    if (saved.getStringValue('group_id') != group ||
+        decoded == null ||
+        decoded.author != me ||
+        decoded.movie.key != movie.key) {
+      throw StateError('Unreadable choice response');
+    }
+    return decoded;
   }
 
   @override
-  Stream<void> watch(String group) async* {
-    final events = StreamController<void>();
-    final unsub = await CentrifugoService.instance.subscribeDelta(
-      'pair:$group',
-      collection,
-      (_) => events.add(null),
+  Stream<ForkMovieChoice?> watch(String group) {
+    final service = CentrifugoService.instance;
+    StreamSubscription<void>? reconnect;
+    return subscribedStream<ForkMovieChoice?>(
+      start: (add) {
+        reconnect = service.reconnected.listen((_) => add(null));
+      },
+      subscribe: (add) =>
+          service.subscribeDelta('pair:$group', collection, (event) {
+            final record = event.record;
+            if (record == null || event.action == 'delete') {
+              add(null);
+              return;
+            }
+            if (record.getStringValue('group_id') != group) return;
+            add(ForkMovieChoice.parse(record));
+          }),
+      stop: () => reconnect?.cancel(),
     );
-    final reconnect = CentrifugoService.instance.reconnected.listen(
-      (_) => events.add(null),
-    );
-    try {
-      yield* events.stream;
-    } finally {
-      await unsub();
-      await reconnect.cancel();
-      await events.close();
-    }
   }
 }

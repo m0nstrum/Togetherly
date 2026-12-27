@@ -91,8 +91,9 @@ class _WatchHomeScreenState extends State<WatchHomeScreen>
     final invite = await ReelsInvite.active(widget.pairData.pairId);
     if (!mounted) return;
     if (invite?.source != _invite?.source ||
-        (invite == null) != (_invite == null))
+        (invite == null) != (_invite == null)) {
       setState(() => _invite = invite);
+    }
   }
 
   /// Флаг лежит в карточке виджета партнёра — его ставит сервер.
@@ -548,15 +549,28 @@ class _WatchHomeScreenState extends State<WatchHomeScreen>
             leading: const Icon(Icons.swipe_rounded),
             title: Text(ruEn('Что посмотрим?', 'What shall we watch?')),
             trailing: const Icon(Icons.chevron_right_rounded),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => ForkMovieSwipesScreen(
-                  groupId: widget.pairData.pairId,
-                  myUid: PocketBaseService().userId ?? '',
-                  partnerUid: widget.pairData.partnerUid,
+            onTap: () {
+              final pair = widget.pairData;
+              final group = pair.pairId;
+              final other = pair.partnerUid;
+              final service = PocketBaseService();
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ForkMovieSwipesScreen(
+                    groupId: group,
+                    myUid: me,
+                    partnerUid: other,
+                    identityChanges: pair,
+                    authChanges: service.authChanges,
+                    isCurrent: () =>
+                        pair.isPaired &&
+                        pair.pairId == group &&
+                        pair.partnerUid == other &&
+                        service.userId == me,
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
           // fork: saved mutual reactions are separate from watch history.
           ListTile(
