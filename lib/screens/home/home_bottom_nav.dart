@@ -98,7 +98,26 @@ class HomeBottomNav extends StatelessWidget {
     // вместе с круглой кнопкой: с прежними отступами она вылезала вправо на
     // 40 пикселей. Ужимаем поля, а не значки — цель под палец трогать нельзя.
     final narrow = MediaQuery.of(context).size.width <= 340;
-    final side = narrow ? 12.0 : 24.0;
+    final side = narrow ? 6.0 : 24.0;
+    final tabs = [
+      for (final i in order)
+        if ((i != 1 || showWidgets) && (i != 4 || showWatch)) i,
+    ];
+    String label(int i) => switch (i) {
+      0 => s.home,
+      1 => s.widgets,
+      4 => s.watchTogether,
+      2 => s.connect,
+      _ => s.profile,
+    };
+    final captionStyle = TextStyle(
+      fontFamily: 'Onest',
+      fontSize: 10,
+      fontWeight: FontWeight.w700,
+      color: theme.textPrimary,
+      inherit: false,
+    );
+    final scaler = MediaQuery.textScalerOf(context);
     return Padding(
       padding: EdgeInsets.fromLTRB(side, 0, side, 20 + bottomInset),
       child: Row(
@@ -114,43 +133,90 @@ class HomeBottomNav extends StatelessWidget {
               ),
               child: Padding(
                 padding: EdgeInsets.symmetric(
-                  horizontal: narrow ? 6 : 10,
+                  horizontal: narrow ? 2 : 10,
                   vertical: 10,
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: [
-                    // Порядок задаёт [order] (раскладка главной с Плюсом),
-                    // спрятанные вкладки пропускаются.
-                    for (final i in order)
-                      if ((i != 1 || showWidgets) && (i != 4 || showWatch))
-                        Expanded(
-                          child: NavBarItem(
-                            svgIcon: switch (i) {
-                              0 => _homeIcon,
-                              1 => _widgetsIcon,
-                              4 => _watchIcon,
-                              2 => _invitesIcon,
-                              _ => _profileIcon,
-                            },
-                            index: i,
-                            label: switch (i) {
-                              0 => s.home,
-                              1 => s.widgets,
-                              4 => s.watchTogether,
-                              2 => s.connect,
-                              _ => s.profile,
-                            },
-                            isActive: selectedIndex == i,
-                            activeColor: activeColor,
-                            activeBg: activeBg,
-                            inactiveColor: inactiveColor,
-                            badgeColor: primary,
-                            showBadge: i == 2 && !isPaired,
-                            onTap: () => onTap(i),
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    // Один режим для всего ряда: при смене вкладки кнопки
+                    // остаются на месте, даже если названия разной длины.
+                    final cell = box.maxWidth / tabs.length;
+                    double labelWidth(int i) => TextPainter.computeWidth(
+                      text: TextSpan(text: label(i), style: captionStyle),
+                      textDirection: Directionality.of(context),
+                      textScaler: scaler,
+                    );
+                    final separate =
+                        (narrow || scaler.scale(10) > 10) &&
+                        tabs.any((i) => labelWidth(i) > cell - 4);
+                    final buttons = Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                      children: [
+                        for (final i in tabs)
+                          Expanded(
+                            child: NavBarItem(
+                              svgIcon: switch (i) {
+                                0 => _homeIcon,
+                                1 => _widgetsIcon,
+                                4 => _watchIcon,
+                                2 => _invitesIcon,
+                                _ => _profileIcon,
+                              },
+                              index: i,
+                              label: label(i),
+                              showLabel: !separate,
+                              isActive: selectedIndex == i,
+                              activeColor: activeColor,
+                              activeBg: activeBg,
+                              inactiveColor: inactiveColor,
+                              badgeColor: primary,
+                              showBadge: i == 2 && !isPaired,
+                              onTap: () => onTap(i),
+                            ),
+                          ),
+                      ],
+                    );
+                    if (!separate || !tabs.contains(selectedIndex)) {
+                      return buttons;
+                    }
+                    // Держим подпись под выбранным значком, у края сдвигаем
+                    // внутрь, чтобы она не попала на скругление панели.
+                    const inset = 16.0;
+                    final room =
+                        box.maxWidth - 2 * inset - labelWidth(selectedIndex);
+                    final offset =
+                        (2 * tabs.indexOf(selectedIndex) + 1 - tabs.length) *
+                        cell;
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        buttons,
+                        // Действие и признак выбора уже озвучивает NavBarItem.
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: inset,
+                          ),
+                          child: Align(
+                            alignment: AlignmentDirectional(
+                              room > 0 ? (offset / room).clamp(-1.0, 1.0) : 0,
+                              0,
+                            ),
+                            child: ExcludeSemantics(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => onTap(selectedIndex),
+                                child: Text(
+                                  label(selectedIndex),
+                                  textAlign: TextAlign.center,
+                                  style: captionStyle,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                  ],
+                      ],
+                    );
+                  },
                 ),
               ),
             ),

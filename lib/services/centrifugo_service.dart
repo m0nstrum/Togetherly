@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'network/server_reach.dart';
 import 'package:pocketbase/pocketbase.dart';
 
+import 'device_session.dart';
 import 'pocketbase_service.dart';
 import 'publish_gate.dart';
 import 'reconnect_detector.dart';
@@ -86,10 +87,7 @@ class CentrifugoService {
       }
       _sessionRefreshedAt = now;
       // Сессию держит authStore: если её удалось освежить, повторяем запрос.
-      await pb
-          .collection('users')
-          .authRefresh()
-          .timeout(const Duration(seconds: 8));
+      await pb.refreshSession(after401: true);
       res = await send();
     }
     final token = (res is Map ? res['token'] : null) as String?;

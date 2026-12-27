@@ -26,12 +26,6 @@ import 'crypto.dart';
 import 'envelope.dart';
 import 'record_codec.dart';
 
-/// Виды файлов `media`, что остаются открытыми: их разбирает сервер (кадры
-/// живого фото для виджета, сервер режет его в раскадровку). Аватар и баннер шифруются
-/// личным ключом, партнёру уходит копия под ключом пары (ForkProfile);
-/// ролики — ключом пары, играют через локальный прокси.
-const Set<String> plainMediaKinds = {'widget_anim'};
-
 /// Тип содержимого по имени файла — прокси отдаёт его плееру.
 String mimeFromName(String? name) {
   final dot = (name ?? '').lastIndexOf('.');

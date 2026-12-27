@@ -137,6 +137,8 @@ class MemberAilment {
   }
 }
 
+typedef _InviteTarget = ({String owner, String group, String code});
+
 /// Represents a single connection/group with 1-9 partners
 class Connection {
   final String id;
@@ -152,6 +154,18 @@ class Connection {
   List<GroupMember> members; // ALL members including self
 
   String inviteCode;
+  bool _disposed = false;
+  final _checking = <_InviteTarget, Future<void>>{};
+  final _issuing = <_InviteTarget, Future<void>>{};
+
+  _InviteTarget get _target => (
+    owner: PocketBaseService().isLoggedIn ? _uid : '',
+    group: pairId,
+    code: inviteCode,
+  );
+
+  bool _current(_InviteTarget target) =>
+      !_disposed && target.owner.isNotEmpty && _target == target;
   String pairId; // actually groupId
   RelationshipType relationshipType;
 
@@ -260,7 +274,10 @@ class Connection {
 
   /// Прямой deep link без веб-хоста (для QR).
   /// Прямой deep link без веб-хоста (для QR). Пустой код — пустая строка.
-  String get inviteDeepLink => ForkIdentity.inviteDeepLink(inviteCode);
+  String get inviteDeepLink => ForkIdentity.inviteDeepLink(
+    inviteCode,
+    fragment: ForkE2E.inviteFragment(inviteCode),
+  );
 
   /// Max members allowed — always 2 (couples only)
   int get maxMembers => 2;
@@ -674,15 +691,18 @@ class Connection {
   /// остаётся: иначе у партнёра пара жива, а у нас «свободен», и связь
   /// расходится молча.
   Future<bool> unpair() async {
+    final owner = _uid;
+    final group = pairId;
     try {
       if (pairId.isNotEmpty &&
           !await PbDataService().unpairGroup(pairId, _uid)) {
         return false;
       }
-    } catch (e) {
-      debugPrint('Unpair failed: $e');
+    } catch (_) {
+      debugPrint('Unpair failed');
       return false;
     }
+    if (_disposed || owner != _uid || group != pairId) return false;
 
     _pairSub?.cancel();
     isPaired = false;
@@ -692,17 +712,9 @@ class Connection {
     pairId = '';
     members = [];
 
-    // Свежий серверный код после распада пары (локальный — фолбэк офлайна).
-    final code = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      oldCode: inviteCode.isNotEmpty ? inviteCode : null,
-    );
-    // НЕ подставляем фейковый локальный код при провале серверного создания
-    // (его нет в invite_codes → партнёру «код не найден»). Пусто → UI даст
-    // перевыпустить; серверный create само-лечит протухший токен (authRefresh).
-    inviteCode = code;
-
-    onChanged?.call();
+    // После распада прежний код привязан к уже закрытой группе.
+    await replaceBoundCode();
+    if (!_disposed && owner == _uid && pairId.isEmpty) onChanged?.call();
     return true;
   }
 
@@ -750,28 +762,28 @@ class Connection {
   ///
   /// Без сессии сверять нечем: экран сам покажет, что связи с аккаунтом нет.
   Future<void> ensureInviteCodeIsReal() async {
-    if (inviteCode.isEmpty || _uid.isEmpty) return;
-    final checked = inviteCode;
+    final target = _target;
+    if (!_current(target) || target.code.isEmpty) return;
+    final issue = _issuing[target];
+    if (issue != null) return issue;
+    if (inviteCodeState == InviteCodeState.ready) return;
+    return _checking.putIfAbsent(
+      target,
+      () => _checkCode(target).whenComplete(() {
+        _checking.remove(target);
+      }),
+    );
+  }
+
+  Future<void> _checkCode(_InviteTarget target) async {
     final mine = await PbDataService().inviteCodeIsMine(
-      checked,
-      ownerUid: _uid,
+      target.code,
+      ownerUid: target.owner,
+      groupId: target.group,
+      stillCurrent: () => _current(target) && !_issuing.containsKey(target),
     );
-    if (mine != false) return;
-    debugPrint('Connection: код $checked на сервере не найден — перевыпуск');
-    // Прежний код на сервере не живёт, сносить там нечего.
-    final fresh = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: isPaired && pairId.isNotEmpty ? pairId : null,
-    );
-    // Пока шла сверка, код мог смениться (перевыпуск кнопкой): свежий не
-    // трогаем.
-    if (inviteCode != checked) return;
-    inviteCode = codeAfterServerCheck(
-      current: checked,
-      mine: mine,
-      fresh: fresh,
-    );
-    onChanged?.call();
+    if (mine != false || !_current(target)) return;
+    await _issue(target, missing: true);
   }
 
   /// Что оставить в поле кода после сверки с сервером.
@@ -790,8 +802,12 @@ class Connection {
   /// Можно ли показывать код и делиться им. См. [InviteCodeState].
   InviteCodeState get inviteCodeState => inviteCodeStateOf(
     code: inviteCode,
-    signedIn: _uid.isNotEmpty,
-    confirmed: ConfirmedInviteCodes.contains(inviteCode, ownerUid: _uid),
+    signedIn: _target.owner.isNotEmpty,
+    confirmed: ConfirmedInviteCodes.contains(
+      inviteCode,
+      ownerUid: _uid,
+      groupId: pairId,
+    ),
   );
 
   /// Код, который можно отдать партнёру: подтверждённый сервером в этом
@@ -810,58 +826,64 @@ class Connection {
     required String fresh,
   }) => fresh.isEmpty ? current : fresh;
 
-  Future<void> regenerateCode() async {
-    final code = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: isPaired && pairId.isNotEmpty ? pairId : null,
-      oldCode: inviteCode.isNotEmpty ? inviteCode : null,
+  Future<void> regenerateCode() => _issue(_target);
+
+  /// Пара появилась или распалась. Код другой группы не годится даже
+  /// при отказе сервера, но удаляем его только после подтверждения замены.
+  Future<void> replaceBoundCode() => _issue(_target, changedGroup: true);
+
+  Future<void> _issue(
+    _InviteTarget target, {
+    bool missing = false,
+    bool changedGroup = false,
+  }) async {
+    if (!_current(target)) return;
+    return _issuing.putIfAbsent(
+      target,
+      () => _newCode(target, missing: missing, changedGroup: changedGroup)
+          .whenComplete(() {
+            _issuing.remove(target);
+          }),
     );
-    // НЕ подставляем фейковый локальный код при провале серверного создания
-    // (его нет в invite_codes → партнёру «код не найден»). Серверный create
-    // само-лечит протухший токен (authRefresh).
-    //
-    // И НЕ затираем рабочий код пустотой: экран, увидев пустое поле, тут же
-    // просит перевыпуск, тот снова не проходит на медленном сервере — и человек
-    // сидит в бесконечной генерации, а партнёру нечего вводить. Не вышло —
-    // остаёмся с прежним кодом, он на сервере жив.
-    final next = codeAfterRegenerate(current: inviteCode, fresh: code);
-    if (next == inviteCode) return;
+  }
+
+  Future<void> _newCode(
+    _InviteTarget target, {
+    required bool missing,
+    required bool changedGroup,
+  }) async {
+    final fresh = await PbDataService().generateInviteCode(
+      ownerUid: target.owner,
+      groupId: target.group,
+      oldCode: missing || target.code.isEmpty ? null : target.code,
+      stillCurrent: () => _current(target),
+    );
+    if (!_current(target)) return;
+    final next = missing || changedGroup
+        ? codeAfterServerCheck(current: target.code, mine: false, fresh: fresh)
+        : codeAfterRegenerate(current: target.code, fresh: fresh);
+    if (next == target.code) return;
     inviteCode = next;
     onChanged?.call();
   }
 
-  /// Generate a group-specific invite code (for adding more members)
   Future<String> generateInviteForGroup() async {
-    if (pairId.isEmpty) return inviteCode;
-    final code = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: pairId,
-      oldCode: inviteCode.isNotEmpty ? inviteCode : null,
-    );
-    if (code.isNotEmpty) {
-      inviteCode = code;
-      onChanged?.call();
-    }
-    return inviteCode;
+    final target = _target;
+    if (target.group.isEmpty) return inviteCode;
+    await _issue(target);
+    if (_disposed || target.owner != _uid || target.group != pairId) return '';
+    return shareableInviteCode;
   }
 
   /// Called when real-time listener detects a new pairId
   Future<void> claimPair(String newPairId) async {
-    if (isSolo) return; // solo-connection никогда не должен становиться парным
+    if (isSolo || _disposed || newPairId.isEmpty) return;
     if (isPaired || pairId.isNotEmpty) return;
+    final owner = _uid;
     pairId = newPairId;
     await refreshPairStatus();
-    // Перевыпускаем код как привязанный к группе: иначе оставшийся unpaired-код
-    // мог бы спарить третьего (accept «у владельца есть группа» создал бы вторую).
-    final code = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: pairId,
-      oldCode: inviteCode.isNotEmpty ? inviteCode : null,
-    );
-    if (code.isNotEmpty) {
-      inviteCode = code;
-      onChanged?.call();
-    }
+    if (newPairId != pairId || owner != _uid || _disposed) return;
+    await replaceBoundCode();
   }
 
   Future<void> refreshPairStatus() async {
@@ -1226,6 +1248,7 @@ class Connection {
   }
 
   void dispose() {
+    _disposed = true;
     _pairSub?.cancel();
   }
 

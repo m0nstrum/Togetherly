@@ -48,9 +48,9 @@ abstract final class ForkSessionEnd {
               'again — your pair, chat and encryption keys are still on this phone.',
         )
       : ruEn(
-          'Вход устарел — так бывает, если долго не открывать приложение. Войдите '
+          'Не удалось восстановить вход на этом телефоне. Войдите '
               'снова — пара, переписка и ключи шифрования остались на телефоне.',
-          'Your sign-in expired — this happens after a long break. Sign in again '
+          'We couldn’t restore your session on this phone. Sign in again '
               '— your pair, chat and encryption keys are still on this phone.',
         );
 }

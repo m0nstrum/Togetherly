@@ -25,7 +25,6 @@ import 'package:url_launcher/url_launcher.dart';
 import '../utils/safe_launch.dart';
 import '../utils/video_link_thumb.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:exif/exif.dart';
 import 'package:youtube_player_flutter/youtube_player_flutter.dart';
 // PlayerState объявлен и в just_audio, и в плеере YouTube: разводим
@@ -35,15 +34,15 @@ import 'package:youtube_player_iframe/youtube_player_iframe.dart'
     show PlayerState;
 import 'package:video_compress/video_compress.dart';
 import 'package:video_player/video_player.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
 import '../models/daily_task.dart';
 import '../dict_strings.dart';
 import '../models/memory.dart';
-import '../models/sound_clip.dart';
+import '../models/memory_frames.dart';
+import '../services/memory_submission.dart';
+import '../services/photo_sender.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import '../models/memory_media.dart';
 import '../models/memory_menu.dart';
-import '../models/upload_failure.dart';
 import '../fork/memories/photo_batch.dart'; // fork: D1/D6
 import '../fork/ui/feedback.dart'; // fork: D13
 import '../fork/ui/upload_notice.dart'; // fork: D5
@@ -65,7 +64,6 @@ import '../widgets/common/coin_reward_toast.dart';
 import '../services/pb_media_service.dart';
 import '../services/screen_awake.dart';
 import '../services/offline/media_cache.dart';
-import '../services/media_service.dart';
 import '../services/memory_repository.dart';
 import '../services/secret_pin_service.dart';
 import '../services/capsule_notification_service.dart';
@@ -106,7 +104,6 @@ import '../services/catalog_service.dart';
 import '../services/offline/pb_id.dart';
 import '../widgets/mood_image.dart';
 import '../models/on_this_day.dart';
-import '../dict_strings.dart' show trKey;
 import '../widgets/rating_widgets.dart';
 import '../services/movie_search_service.dart';
 import '../widgets/common/pin_entry_sheet.dart';
@@ -240,12 +237,6 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
   late final MemoryFeedController _feed = MemoryFeedController(
     filterMode: widget.filterMode,
   );
-
-  /// Задание дня, из строки которого открыта форма. Живёт до сохранения пина:
-  /// форма сама решает тип по вложенному медиа, и без этой памяти ответ на
-  /// текстовое задание со снимком не закрывал ничего. Вход из листа выбора
-  /// типов ставит null — там человек выбирает сам, задание ни при чём.
-  String? _formTaskId;
 
   /// Выбор порядка: по дате события или по дате добавления.
   Future<void> _openSortSheet() async {
@@ -4043,77 +4034,88 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
   /// внутри строки листа; теперь лист — сетка плиток, и переход вызывается
   /// отдельно.
   /// Правка записи тем же экраном, что и создание.
-  void _openMemoryEditor(Memory memory) {
-    final frames = <String>[
-      if (memory.imageUrls?.isNotEmpty == true)
-        ...memory.imageUrls!
-      else if (memory.imageUrl?.isNotEmpty == true)
-        memory.imageUrl!,
-    ];
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => MemoryPhotoFormScreen(
-          theme: widget.theme,
-          existing: MemoryFormPrefill(
-            frames: frames,
-            title: memory.title ?? '',
-            caption: memory.caption ?? '',
-            locationName: memory.locationName ?? '',
-            latitude: memory.latitude,
-            longitude: memory.longitude,
-            isAdult: memory.isAdult,
-            date: memory.createdAt,
+  void _withMemoryTarget(Future<void> Function(MemorySubmission) open) {
+    if (_groupId.isEmpty || (_myUid ?? '').isEmpty) {
+      _secretSnack(trKey('memoryTargetChanged'), error: true);
+      return;
+    }
+    final original = pair;
+    unawaited(
+      PhotoSession.run(
+        pair: original,
+        mounted: () => mounted && identical(pair, original),
+        action: (session) => open(
+          MemorySubmission(
+            groupId: session.audience.group,
+            active: session.active,
           ),
-          onSave:
-              ({
-                required type,
-                required title,
-                required caption,
-                mediaPaths,
-                keptUrls,
-                mediaPath,
-                locationName,
-                latitude,
-                longitude,
-                required isAdult,
-                customDate,
-              }) async {
-                // Новые кадры сперва уезжают в хранилище, потом встают в конец
-                // списка — обложка при этом не меняется.
-                // fork: D6 — не залитые кадры не теряем молча: повтор или отказ
-                final added = await uploadPhotosConfirmed(
-                  context,
-                  mediaPaths ?? const <String>[],
-                  (path, i) {
-                    final timestamp = DateTime.now().millisecondsSinceEpoch;
-                    final ext = path.split('.').last;
-                    return MediaService().uploadFileWithReason(
-                      path,
-                      'memories/$_groupId/memory_${timestamp}_$i.$ext',
-                    );
-                  },
-                );
-                if (added == null) throw const MemorySaveAborted();
-                final next = <String>[...(keptUrls ?? const []), ...added];
-                await _memRepo.update(
-                  groupId: _groupId,
-                  memoryId: memory.id,
-                  title: title,
-                  caption: caption,
-                  locationName: locationName,
-                  latitude: latitude,
-                  longitude: longitude,
-                  imageUrls: next.isEmpty ? null : next,
-                  isAdult: isAdult,
-                  customDate: customDate,
-                );
-              },
         ),
-        settings: const RouteSettings(name: '/memory_photo_form'),
       ),
     );
   }
+
+  void _openMemoryEditor(Memory memory) =>
+      _withMemoryTarget((submission) async {
+        if (memory.groupId != submission.groupId) return;
+        final frames = <String>[
+          if (memory.imageUrls?.isNotEmpty == true)
+            ...memory.imageUrls!
+          else if (memory.imageUrl?.isNotEmpty == true)
+            memory.imageUrl!,
+        ];
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryPhotoFormScreen(
+              theme: widget.theme,
+              existing: MemoryFormPrefill(
+                frames: frames,
+                title: memory.title ?? '',
+                caption: memory.caption ?? '',
+                locationName: memory.locationName ?? '',
+                latitude: memory.latitude,
+                longitude: memory.longitude,
+                isAdult: memory.isAdult,
+                date: memory.createdAt,
+              ),
+              onSave:
+                  ({
+                    required type,
+                    required title,
+                    required caption,
+                    required frames,
+                    locationName,
+                    latitude,
+                    longitude,
+                    required isAdult,
+                    customDate,
+                  }) async {
+                    // Храним кадры в том же порядке, что и на экране.
+                    final ok = await _submitMemory(
+                      submission,
+                      frames: frames,
+                      persist: (media) => _memRepo.update(
+                        groupId: submission.groupId,
+                        memoryId: memory.id,
+                        active: submission.active,
+                        title: title,
+                        caption: caption,
+                        locationName: locationName ?? '',
+                        latitude: latitude,
+                        longitude: longitude,
+                        replacePlace: true,
+                        imageUrls: media.photos,
+                        isAdult: isAdult,
+                        customDate: customDate,
+                      ),
+                    );
+                    if (!ok) throw const MemorySaveAborted();
+                  },
+            ),
+            settings: const RouteSettings(name: '/memory_photo_form'),
+          ),
+        );
+      });
 
   void _openMemoryForm(
     MemoryType type, {
@@ -4128,185 +4130,198 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
       );
       return;
     }
-    _formTaskId = taskId;
-    // Заметка живёт в той же форме, что фото: без выбранного медиа она сама
-    // сохраняет пин типом text (`_effectiveType`). Отдельной плитки в листе
-    // выбора у заметки нет, а задание дня приводит сюда напрямую. Своё
-    // видео снимается здесь же: с одним роликом форма сохраняет `video`.
-    if (type == MemoryType.photo ||
-        type == MemoryType.text ||
-        type == MemoryType.video) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MemoryPhotoFormScreen(
-            theme: widget.theme,
-            initialMedia: initialMedia,
-            onSave:
-                ({
-                  required type,
-                  required title,
-                  required caption,
-                  mediaPaths,
-                  keptUrls,
-                  mediaPath,
-                  locationName,
-                  latitude,
-                  longitude,
-                  required isAdult,
-                  customDate,
-                }) async {
-                  // fork: D2 — форма закроется только после успеха
-                  final saved = await _saveNewMemory(
-                    type: type,
-                    title: title,
+    _withMemoryTarget((submission) async {
+      // Заметка живёт в той же форме, что фото: без выбранного медиа она сама
+      // сохраняет пин типом text (`_effectiveType`). Отдельной плитки в листе
+      // выбора у заметки нет, а задание дня приводит сюда напрямую. Своё
+      // видео снимается здесь же: с одним роликом форма сохраняет `video`.
+      if (type == MemoryType.photo ||
+          type == MemoryType.text ||
+          type == MemoryType.video) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryPhotoFormScreen(
+              theme: widget.theme,
+              initialMedia: initialMedia,
+              onSave:
+                  ({
+                    required type,
+                    required title,
+                    required caption,
+                    required frames,
+                    locationName,
+                    latitude,
+                    longitude,
+                    required isAdult,
+                    customDate,
+                  }) async {
+                    // fork: D2 — форма закроется только после успеха
+                    final saved = await _saveNewMemory(
+                      submission,
+                      taskId: taskId,
+                      type: type,
+                      title: title,
+                      caption: caption,
+                      locationName: locationName ?? '',
+                      latitude: latitude,
+                      longitude: longitude,
+                      frames: frames,
+                      isAdult: isAdult,
+                      customDate: customDate,
+                    );
+                    if (!saved) throw const MemorySaveAborted();
+                  },
+            ),
+            settings: const RouteSettings(name: '/memory_photo_form'),
+          ),
+        );
+      } else if (type == MemoryType.music) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryMusicFormScreen(
+              theme: widget.theme,
+              onFetchMeta: _fetchMusicMeta,
+              onSave:
+                  ({
+                    required musicTitle,
+                    required musicArtist,
+                    required musicUrl,
+                    musicCoverUrl,
+                    musicPath,
+                    caption = '',
+                    customDate,
+                  }) => _saveNewMemory(
+                    submission,
+                    taskId: taskId,
+                    type: MemoryType.music,
                     caption: caption,
-                    locationName: locationName ?? '',
+                    musicTitle: musicTitle,
+                    musicArtist: musicArtist,
+                    musicUrl: musicUrl,
+                    musicCoverUrl: musicCoverUrl,
+                    musicPath: musicPath,
+                    customDate: customDate,
+                  ),
+            ),
+            settings: const RouteSettings(name: '/memory_music_form'),
+          ),
+        );
+      } else if (type == MemoryType.location) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryLocationFormScreen(
+              theme: widget.theme,
+              onSave:
+                  ({
+                    required locationName,
+                    latitude,
+                    longitude,
+                    caption = '',
+                    customDate,
+                  }) => _saveNewMemory(
+                    submission,
+                    taskId: taskId,
+                    type: MemoryType.location,
+                    caption: caption,
+                    locationName: locationName,
                     latitude: latitude,
                     longitude: longitude,
-                    mediaPaths: mediaPaths,
-                    mediaPath: mediaPath,
-                    isAdult: isAdult,
                     customDate: customDate,
-                  );
-                  if (!saved) throw const MemorySaveAborted();
-                },
+                  ),
+            ),
+            settings: const RouteSettings(name: '/memory_location_form'),
           ),
-          settings: const RouteSettings(name: '/memory_photo_form'),
-        ),
-      );
-    } else if (type == MemoryType.music) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MemoryMusicFormScreen(
-            theme: widget.theme,
-            onFetchMeta: _fetchMusicMeta,
-            onSave:
-                ({
-                  required musicTitle,
-                  required musicArtist,
-                  required musicUrl,
-                  musicCoverUrl,
-                  musicPath,
-                  caption = '',
-                  customDate,
-                }) => _saveNewMemory(
-                  type: MemoryType.music,
-                  caption: caption,
-                  musicTitle: musicTitle,
-                  musicArtist: musicArtist,
-                  musicUrl: musicUrl,
-                  musicCoverUrl: musicCoverUrl,
-                  musicPath: musicPath,
-                  customDate: customDate,
-                ),
+        );
+      } else if (type == MemoryType.book) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryBookFormScreen(
+              theme: widget.theme,
+              onSave:
+                  ({
+                    required bookTitle,
+                    required bookAuthor,
+                    bookCoverUrl,
+                    bookYear,
+                    bookPublisher,
+                    bookInfoUrl,
+                    rating,
+                    required caption,
+                    customDate,
+                  }) => _saveNewMemory(
+                    submission,
+                    taskId: taskId,
+                    type: MemoryType.book,
+                    title: bookTitle,
+                    caption: caption,
+                    bookAuthor: bookAuthor,
+                    bookCoverUrl: bookCoverUrl,
+                    bookYear: bookYear,
+                    bookPublisher: bookPublisher,
+                    bookInfoUrl: bookInfoUrl,
+                    rating: rating,
+                    customDate: customDate,
+                  ),
+            ),
+            settings: const RouteSettings(name: '/memory_book_form'),
           ),
-          settings: const RouteSettings(name: '/memory_music_form'),
-        ),
-      );
-    } else if (type == MemoryType.location) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MemoryLocationFormScreen(
-            theme: widget.theme,
-            onSave:
-                ({
-                  required locationName,
-                  latitude,
-                  longitude,
-                  caption = '',
-                  customDate,
-                }) => _saveNewMemory(
-                  type: MemoryType.location,
-                  caption: caption,
-                  locationName: locationName,
-                  latitude: latitude,
-                  longitude: longitude,
-                  customDate: customDate,
-                ),
+        );
+      } else if (type == MemoryType.movie) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MemoryMovieFormScreen(
+              theme: widget.theme,
+              onSave:
+                  ({
+                    required movieTitle,
+                    movieOriginalTitle,
+                    moviePosterUrl,
+                    movieYear,
+                    movieKind,
+                    movieGenres,
+                    movieCountry,
+                    movieRatingKp,
+                    movieInfoUrl,
+                    rating,
+                    required caption,
+                    customDate,
+                  }) => _saveNewMemory(
+                    submission,
+                    taskId: taskId,
+                    type: MemoryType.movie,
+                    title: movieTitle,
+                    caption: caption,
+                    movieOriginalTitle: movieOriginalTitle,
+                    moviePosterUrl: moviePosterUrl,
+                    movieYear: movieYear,
+                    movieKind: movieKind,
+                    movieGenres: movieGenres,
+                    movieCountry: movieCountry,
+                    movieRatingKp: movieRatingKp,
+                    movieInfoUrl: movieInfoUrl,
+                    rating: rating,
+                    customDate: customDate,
+                  ),
+            ),
+            settings: const RouteSettings(name: '/memory_movie_form'),
           ),
-          settings: const RouteSettings(name: '/memory_location_form'),
-        ),
-      );
-    } else if (type == MemoryType.book) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MemoryBookFormScreen(
-            theme: widget.theme,
-            onSave:
-                ({
-                  required bookTitle,
-                  required bookAuthor,
-                  bookCoverUrl,
-                  bookYear,
-                  bookPublisher,
-                  bookInfoUrl,
-                  rating,
-                  required caption,
-                  customDate,
-                }) => _saveNewMemory(
-                  type: MemoryType.book,
-                  title: bookTitle,
-                  caption: caption,
-                  bookAuthor: bookAuthor,
-                  bookCoverUrl: bookCoverUrl,
-                  bookYear: bookYear,
-                  bookPublisher: bookPublisher,
-                  bookInfoUrl: bookInfoUrl,
-                  rating: rating,
-                  customDate: customDate,
-                ),
-          ),
-          settings: const RouteSettings(name: '/memory_book_form'),
-        ),
-      );
-    } else if (type == MemoryType.movie) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MemoryMovieFormScreen(
-            theme: widget.theme,
-            onSave:
-                ({
-                  required movieTitle,
-                  movieOriginalTitle,
-                  moviePosterUrl,
-                  movieYear,
-                  movieKind,
-                  movieGenres,
-                  movieCountry,
-                  movieRatingKp,
-                  movieInfoUrl,
-                  rating,
-                  required caption,
-                  customDate,
-                }) => _saveNewMemory(
-                  type: MemoryType.movie,
-                  title: movieTitle,
-                  caption: caption,
-                  movieOriginalTitle: movieOriginalTitle,
-                  moviePosterUrl: moviePosterUrl,
-                  movieYear: movieYear,
-                  movieKind: movieKind,
-                  movieGenres: movieGenres,
-                  movieCountry: movieCountry,
-                  movieRatingKp: movieRatingKp,
-                  movieInfoUrl: movieInfoUrl,
-                  rating: rating,
-                  customDate: customDate,
-                ),
-          ),
-          settings: const RouteSettings(name: '/memory_movie_form'),
-        ),
-      );
-    } else {
-      // Видео по ссылке (и прочие легаси-типы) — открываем форму сразу
-      // на вкладке «По ссылке».
-      _showCreateMemoryForm(type, startWithUrl: type == MemoryType.video);
-    }
+        );
+      } else {
+        // Видео по ссылке (и прочие легаси-типы) — открываем форму сразу
+        // на вкладке «По ссылке».
+        await _showCreateMemoryForm(
+          MemoryType.video,
+          submission,
+          taskId,
+          startWithUrl: true,
+        );
+      }
+    });
   }
 
   void _showSupportedVideoServicesDialog() => showAppSheet<void>(
@@ -4325,7 +4340,12 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
   Future<Map<String, String?>> _fetchMusicMeta(String url) =>
       MusicMetaService.instance.fetch(url);
 
-  void _showCreateMemoryForm(MemoryType type, {bool startWithUrl = false}) {
+  Future<void> _showCreateMemoryForm(
+    MemoryType type,
+    MemorySubmission submission,
+    String? taskId, {
+    bool startWithUrl = false,
+  }) async {
     final titleCtrl = TextEditingController();
     final captionCtrl = TextEditingController();
     final locationCtrl = TextEditingController();
@@ -4353,7 +4373,7 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
     // Дата воспоминания: если задана — пин уезжает в прошлое на ленте.
     DateTime? customDate;
 
-    showAppSheet(
+    await showAppSheet<void>(
       context,
       background: widget.theme.cardSurface,
       builder: (ctx) => StatefulBuilder(
@@ -6066,13 +6086,22 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
                   height: 50,
                   child: ElevatedButton(
                     onPressed: () async {
-                      Navigator.pop(context);
                       // When video form is in "by link" mode — treat as videoLink
                       final effectiveType =
                           (type == MemoryType.video && useVideoUrl)
                           ? MemoryType.videoLink
                           : type;
-                      await _saveNewMemory(
+                      if (effectiveType == MemoryType.videoLink &&
+                          videoLinkCtrl.text.trim().isEmpty) {
+                        _secretSnack(
+                          LocaleService.current.videoLink,
+                          error: true,
+                        );
+                        return;
+                      }
+                      final saved = await _saveNewMemory(
+                        submission,
+                        taskId: taskId,
                         type: effectiveType,
                         title: titleCtrl.text.trim(),
                         caption: captionCtrl.text.trim(),
@@ -6083,10 +6112,16 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
                         musicArtist: musicArtistCtrl.text.trim(),
                         musicUrl: musicUrlCtrl.text.trim(),
                         musicCoverUrl: fetchedCoverUrl,
-                        mediaPaths: selectedPhotos.isNotEmpty
-                            ? selectedPhotos.map((f) => f.path).toList()
+                        frames:
+                            effectiveType == MemoryType.video &&
+                                selectedMedia != null
+                            ? MemoryFrames([
+                                MemoryFrame.picked(
+                                  selectedMedia!.path,
+                                  mimeType: 'video/mp4',
+                                ),
+                              ])
                             : null,
-                        mediaPath: selectedMedia?.path,
                         musicPath: selectedMusicPath,
                         // videoLink-specific
                         videoLinkUrl: effectiveType == MemoryType.videoLink
@@ -6097,6 +6132,10 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
                         isAdult: isAdultPhoto,
                         customDate: customDate,
                       );
+                      if (saved &&
+                          context.mounted &&
+                          ModalRoute.of(context)?.isCurrent == true)
+                        Navigator.pop(context);
                     },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: primary,
@@ -6146,7 +6185,53 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
   }
 
   // fork: возвращает true, только если запись сохранена (форма закрывается по успеху)
-  Future<bool> _saveNewMemory({
+  Future<bool> _submitMemory(
+    MemorySubmission submission, {
+    required MemoryFrames? frames,
+    String? musicPath,
+    required Future<bool> Function(MemoryAttachments media) persist,
+  }) async {
+    if (!mounted) return false;
+    try {
+      final result = await submission.submit(
+        frames: frames,
+        musicPath: musicPath,
+        persist: persist,
+        uploadPhotos: (paths, upload) =>
+            uploadPhotosConfirmed(context, paths, upload),
+      );
+      if (!mounted) return false;
+      switch (result) {
+        case MemorySaveResult.saved:
+          return true;
+        case MemorySaveResult.unavailable:
+          _secretSnack(trKey('memoryTargetChanged'), error: true);
+          return false;
+        case MemorySaveResult.failed:
+          _secretSnack(trKey('memoryChangeFailed'), error: true);
+          return false;
+        case MemorySaveResult.cancelled:
+        case MemorySaveResult.busy:
+          return false;
+      }
+    } on MemoryUploadException catch (e) {
+      if (mounted)
+        showUploadFailure(
+          context,
+          e.failure,
+          what: trKey('memoryChangeFailed'),
+        );
+    } catch (e) {
+      if (mounted)
+        ForkNotice.error(context, e, what: trKey('memoryChangeFailed'));
+    }
+    return false;
+  }
+
+  Future<bool> _saveNewMemory(
+    MemorySubmission submission, {
+    required String? taskId,
+    MemoryFrames? frames,
     required MemoryType type,
     String title = '',
     String caption = '',
@@ -6157,11 +6242,7 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
     String musicArtist = '',
     String musicUrl = '',
     String? musicCoverUrl,
-    List<String>? mediaPaths, // multiple photos
-    String? mediaPath, // single video
     String? musicPath,
-    // Звук к фото или видео из листа «Звук»: файл на диске до заливки
-    SoundClip? sound,
     // videoLink
     String? videoLinkUrl,
     String? videoLinkThumb,
@@ -6187,302 +6268,67 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
     // Если задано — момент «в памяти» будет именно этой даты, а не «сейчас».
     DateTime? customDate,
   }) async {
-    if (_myUid == null || _groupId.isEmpty) return false;
-
-    // Check rate limit before uploading to avoid wasting bandwidth
-    try {
-      await RateLimiterService().checkMemory();
-    } on RateLimitException catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.message),
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 4),
-          ),
+    if (!mounted) return false;
+    final name = widget.userData?.displayName ?? '';
+    final avatar = widget.userData?.avatarUrl ?? '';
+    final saved = await _submitMemory(
+      submission,
+      frames: frames,
+      musicPath: musicPath,
+      persist: (media) async {
+        final linked = type == MemoryType.videoLink;
+        final artist = linked ? videoLinkAuthor : musicArtist;
+        final memory = await _memRepo.add(
+          active: submission.active,
+          groupId: submission.groupId,
+          authorName: name,
+          authorAvatar: avatar,
+          type: type,
+          title: title.isNotEmpty ? title : null,
+          caption: caption.isNotEmpty ? caption : null,
+          locationName: locationName.isNotEmpty ? locationName : null,
+          latitude: latitude,
+          longitude: longitude,
+          musicTitle: musicTitle.isNotEmpty ? musicTitle : null,
+          musicArtist: (artist ?? '').isEmpty ? null : artist,
+          musicUrl: media.music ?? (musicUrl.isEmpty ? null : musicUrl),
+          musicCoverUrl: musicCoverUrl,
+          imageUrl: linked ? videoLinkThumb : media.cover,
+          imageUrls: media.photos.isEmpty ? null : media.photos,
+          videoUrl: linked ? videoLinkUrl : media.video,
+          bookAuthor: bookAuthor,
+          bookCoverUrl: bookCoverUrl,
+          bookYear: bookYear,
+          bookPublisher: bookPublisher,
+          bookInfoUrl: bookInfoUrl,
+          movieOriginalTitle: movieOriginalTitle,
+          moviePosterUrl: moviePosterUrl,
+          movieYear: movieYear,
+          movieKind: movieKind,
+          movieGenres: movieGenres,
+          movieCountry: movieCountry,
+          movieRatingKp: movieRatingKp,
+          movieInfoUrl: movieInfoUrl,
+          rating: rating,
+          isAdult: isAdult,
+          customDate: customDate,
+          dailyTaskId: taskId,
         );
-      }
-      return false;
-    }
-
-    // Show loading indicator
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Row(
-            children: [
-              M3Loading(size: 24, color: _cs.inversePrimary),
-              const SizedBox(width: 12),
-              Expanded(child: Text(LocaleService.current.uploadingMemory)),
-            ],
-          ),
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 30),
-        ),
-      );
-    }
-
-    String? uploadedImageUrl;
-    List<String> uploadedImageUrls = [];
-    String? uploadedVideoUrl;
-    String? uploadedMusicUrl;
-
-    try {
-      // Upload multiple photos if selected
-      if (type == MemoryType.photo &&
-          mediaPaths != null &&
-          mediaPaths.isNotEmpty) {
-        if (!mounted) return false;
-        // fork: D1 — часть фото не залилась: «загружено N из M», повтор или отказ
-        final urls = await uploadPhotosConfirmed(
-          context,
-          mediaPaths,
-          (path, i) {
-            final timestamp = DateTime.now().millisecondsSinceEpoch;
-            final ext = path.split('.').last;
-            return MediaService().uploadFileWithReason(
-              path,
-              'memories/$_groupId/memory_${timestamp}_$i.$ext',
-            );
-          },
-          beforeAsk: () => ScaffoldMessenger.of(context).hideCurrentSnackBar(),
-        );
-        if (urls == null) {
-          if (mounted) ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          return false;
-        }
-        uploadedImageUrls = urls;
-        uploadedImageUrl = uploadedImageUrls.first;
-      }
-
-      // Upload video if selected (even when type==photo: unified picker may
-      // return a photo+video mix, and we don't want to silently drop the video)
-      if (mediaPath != null) {
-        final timestamp = DateTime.now().millisecondsSinceEpoch;
-        final ext = mediaPath.split('.').last;
-        final fileName = 'memory_$timestamp.$ext';
-        final destination = 'memories/$_groupId/$fileName';
-
-        // Generate and upload thumbnail so the preview card has an image.
-        // Таймаут обязателен: VideoCompress.getByteThumbnail на части устройств
-        // виснет и future не возвращается → сохранение воспоминания крутится
-        // вечно. По таймауту возвращаем null → создаём воспоминание без превью
-        // (тайл покажет заглушку с кнопкой play), но НЕ блокируем сохранение.
-        try {
-          final thumbBytes = await VideoCompress.getByteThumbnail(
-            mediaPath,
-            quality: 80,
-            position: -1,
-          ).timeout(const Duration(seconds: 30), onTimeout: () => null);
-          if (thumbBytes != null) {
-            final tempDir = await getTemporaryDirectory();
-            final thumbFile = File('${tempDir.path}/thumb_$timestamp.jpg');
-            await thumbFile.writeAsBytes(thumbBytes);
-            final thumbUrl = await MediaService().uploadFile(
-              thumbFile.path,
-              'memories/$_groupId/thumb_$timestamp.jpg',
-            );
-            thumbFile.delete().catchError((_) => thumbFile);
-            if (thumbUrl != null) uploadedImageUrl = thumbUrl;
-          }
-        } catch (e) {
-          debugPrint('Video thumbnail upload failed: $e');
-          unawaited(
-            Sentry.captureException(
-              e,
-              withScope: (s) {
-                s.setExtra(
-                  'reason',
-                  'video thumbnail generation/upload failed',
-                );
-                s.level = SentryLevel.warning;
-              },
-            ),
-          );
-        }
-
-        final videoOutcome = await MediaService().uploadFileWithReason(
-          mediaPath,
-          destination,
-        );
-        final url = videoOutcome.ref;
-        if (url != null) {
-          uploadedVideoUrl = url;
-        } else {
-          // Причину отказа сервис уже отправил в Bugsink сам (обрывы сети и
-          // протухшую сессию — нет: это не баги). Здесь только говорим её.
-          if (mounted) {
-            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  uploadFailureText(
-                    videoOutcome.failure ?? UploadFailure.other,
-                    LocaleService.current,
-                    video: true,
-                  ),
-                ),
-                behavior: SnackBarBehavior.floating,
-                duration: const Duration(seconds: 5),
-              ),
-            );
-          }
-          return false;
-        }
-      }
-
-      // Upload music file if selected
-      if (musicPath != null) {
-        final timestamp = DateTime.now().millisecondsSinceEpoch;
-        final ext = musicPath.split('.').last;
-        final fileName = 'music_$timestamp.$ext';
-        final destination = 'music/$_groupId/$fileName';
-
-        // fork: D5 — не залилась музыка: говорим причину, запись без неё не сохраняем
-        final musicOutcome = await MediaService().uploadFileWithReason(
-          musicPath,
-          destination,
-        );
-        uploadedMusicUrl = musicOutcome.ref;
-        if (uploadedMusicUrl == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-            showUploadFailure(
-              context,
-              musicOutcome.failure,
-              what: ruEn(
-                'Музыка не загрузилась, запись не сохранена',
-                'The music didn’t upload, the memory wasn’t saved',
-              ),
-            );
-          }
-          return false;
-        }
-      }
-
-      // Звук к фото или видео заливается, как кадры: без сети получит
-      // localfile:// и уедет очередью, ссылку в записи подменит MediaCache.
-      SoundClip? finalSound = sound;
-      if (sound != null && sound.isLocalFile) {
-        final timestamp = DateTime.now().millisecondsSinceEpoch;
-        final soundOutcome = await MediaService().uploadFileWithReason(
-          sound.url,
-          'memories/$_groupId/sound_$timestamp.m4a',
-        );
-        if (soundOutcome.ref == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  uploadFailureText(
-                    soundOutcome.failure ?? UploadFailure.other,
-                    LocaleService.current,
-                    video: false,
-                  ),
-                ),
-                behavior: SnackBarBehavior.floating,
-                duration: const Duration(seconds: 5),
-              ),
-            );
-          }
-          return false;
-        }
-        finalSound = sound.withUrl(soundOutcome.ref!);
-      }
-
-      // Use provided musicUrl if no file uploaded
-      final finalMusicUrl =
-          uploadedMusicUrl ?? (musicUrl.isNotEmpty ? musicUrl : null);
-
-      // For videoLink type — resolve fields
-      final finalVideoUrl = type == MemoryType.videoLink
-          ? (videoLinkUrl?.isNotEmpty == true ? videoLinkUrl : null)
-          : uploadedVideoUrl;
-      final finalImageUrl = type == MemoryType.videoLink
-          ? videoLinkThumb
-          : uploadedImageUrl;
-      final finalMusicArtist = type == MemoryType.videoLink
-          ? (videoLinkAuthor?.isNotEmpty == true ? videoLinkAuthor : null)
-          : (musicArtist.isNotEmpty ? musicArtist : null);
-
-      await _memRepo.add(
-        groupId: _groupId,
-        authorName: widget.userData?.displayName ?? '',
-        authorAvatar: widget.userData?.avatarUrl ?? '',
-        type: type,
-        title: title.isNotEmpty ? title : null,
-        caption: caption.isNotEmpty ? caption : null,
-        locationName: locationName.isNotEmpty ? locationName : null,
-        latitude: latitude,
-        longitude: longitude,
-        musicTitle: musicTitle.isNotEmpty ? musicTitle : null,
-        musicArtist: finalMusicArtist,
-        musicUrl: finalMusicUrl,
-        musicCoverUrl: musicCoverUrl,
-        imageUrl: finalImageUrl,
-        imageUrls: uploadedImageUrls.isNotEmpty ? uploadedImageUrls : null,
-        videoUrl: finalVideoUrl,
-        sound: finalSound,
-        bookAuthor: bookAuthor,
-        bookCoverUrl: bookCoverUrl,
-        bookYear: bookYear,
-        bookPublisher: bookPublisher,
-        bookInfoUrl: bookInfoUrl,
-        movieOriginalTitle: movieOriginalTitle,
-        moviePosterUrl: moviePosterUrl,
-        movieYear: movieYear,
-        movieKind: movieKind,
-        movieGenres: movieGenres,
-        movieCountry: movieCountry,
-        movieRatingKp: movieRatingKp,
-        movieInfoUrl: movieInfoUrl,
-        rating: rating,
-        isAdult: isAdult,
-        customDate: customDate,
-        dailyTaskId: _formTaskId,
-      );
-      // Задание закрывается один раз: следующий пин, добавленный вручную,
-      // к этой строке отношения не имеет.
-      _formTaskId = null;
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(LocaleService.current.memoryAddedSuccess),
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 2),
-          ),
-        );
-        _tryClaimMemoryReward();
-      }
-      return true;
-    } catch (e) {
-      debugPrint('Save memory failed: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        // fork: D13 — причина по-человечески, а не `Exception: …`
-        ForkNotice.error(
-          context,
-          e,
-          what: ruEn(
-            'Не удалось сохранить воспоминание',
-            'Couldn’t save the memory',
-          ),
-        );
-      }
-      return false;
-    }
+        return memory != null;
+      },
+    );
+    if (!saved || !mounted || !submission.active()) return false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(LocaleService.current.memoryAddedSuccess),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+    unawaited(_tryClaimMemoryReward());
+    return true;
   }
 
-  // =============================================
-  // HELPER METHODS: Location, Distance, Time, Avatar
-  // =============================================
-
-  /// Fetch user location for distance display on photo cards
-  /// Extract GPS (lat, lng) from a photo file's EXIF data.
-  /// Returns null if no GPS tag found or parsing fails.
   static Future<(double, double)?> _extractExifGps(String imagePath) async {
     try {
       final bytes = await File(imagePath).readAsBytes();
@@ -6530,11 +6376,8 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
   Future<void> _fetchUserLocation() async {
     try {
       if (!await Geolocator.isLocationServiceEnabled()) return;
-      LocationPermission perm = await Geolocator.checkPermission();
-      if (perm == LocationPermission.denied) {
-        perm = await Geolocator.requestPermission();
-      }
-      if (perm == LocationPermission.deniedForever) return;
+      // Запрос разрешения остаётся у явного действия «Моё местоположение».
+      final perm = await Geolocator.checkPermission();
       if (perm != LocationPermission.always &&
           perm != LocationPermission.whileInUse) {
         return;
@@ -6563,7 +6406,7 @@ class _MemoryLaneScreenState extends State<MemoryLaneScreen> {
         });
       }
     } catch (e) {
-      debugPrint('Failed to get user location: $e');
+      debugPrint('memory_lane: расстояние недоступно');
     }
   }
 

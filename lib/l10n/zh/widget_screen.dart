@@ -2,6 +2,13 @@
 // Почему колонка лежит отдельно — см. `zh.dart`.
 
 const Map<String, String> widgetScreenZh = {
+  'widgetLockScreen': '锁定屏幕',
+  'widgetMine': '我的小组件',
+  'widgetBrowse': '选择小组件',
+  'widgetEmpty': '添加到主屏幕的小组件会显示在这里。',
+  'widgetUnavailable': '无法加载小组件列表。你仍可在“添加”中调整设置。',
+  'widgetAutosave': '自动保存',
+  'widgetInstalled': '在此设备上',
   'loveHintFailTitle': '照片没加载出来',
   'loveHintFailSub': '点一下刷新',
   'loveHintOwnTitle': '添加照片和心情',
@@ -195,4 +202,12 @@ const Map<String, String> widgetScreenZh = {
   'canvasWidgetEmpty': '一起画点什么吧',
   'partnerTaskPhotosTitle': '今日任务里的照片',
   'partnerTaskPhotosHint': '{name} 在今日任务里发的照片，也会出现在小组件上',
+  'widgetPhotosPairChanged': '关联已更改。请重新打开小组件来选择照片。',
+  'widgetPhotosPending': '动态同步后，此设备上的照片将会显示在这里。',
+  'widgetPhotosPickerError': '无法打开照片。请检查相册权限后重试。',
+  'widgetPhotosSharedHint': '这些照片会显示在伴侣的小组件里',
+  'widgetPhotosCopyHint': '设备里的新照片也会添加到你们的共同动态',
+  'widgetPhotosPartSaved': '部分照片已添加到共同动态。请重新保存小组件。',
+  'widgetPhotosReorder': '拖动手柄或轻点照片的位置调整顺序',
+  'widgetPhotosLimit': '小组件最多可放 10 张照片，请减少选择。',
 };

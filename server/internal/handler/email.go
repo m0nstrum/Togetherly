@@ -111,7 +111,7 @@ func PasswordReset(r *router.Router[*core.RequestEvent], now func() time.Time, l
 			mu.Lock()
 			delete(last, rec.Id)
 			mu.Unlock()
-			log.Error("pwreset: письмо не ушло", "uid", rec.Id, "err", err)
+			log.Error("pwreset: письмо не ушло", "uid", rec.Id)
 		}
 		return e.NoContent(http.StatusNoContent)
 	})
@@ -213,7 +213,7 @@ func EmailChange(r *router.Router[*core.RequestEvent], now func() time.Time, log
 		}
 		if err := e.App.NewMailClient().Send(msg); err != nil {
 			unsend()
-			log.Warn("email-change: письмо не ушло", "uid", e.Auth.Id, "err", err)
+			log.Warn("email-change: письмо не ушло", "uid", e.Auth.Id)
 			return fail(e, http.StatusBadGateway, "mail")
 		}
 		mu.Lock()
@@ -265,13 +265,12 @@ func EmailChange(r *router.Router[*core.RequestEvent], now func() time.Time, log
 		if err != nil {
 			return e.NotFoundError("", err)
 		}
-		old := rec.Email()
 		rec.SetEmail(email)
 		rec.SetVerified(true)
 		if err := e.App.Save(rec); err != nil {
 			return e.InternalServerError("", err)
 		}
-		log.Info("email-change: почта сменена", "uid", rec.Id, "from", old, "to", email)
+		log.Info("email-change: почта сменена", "uid", rec.Id)
 		token, err := rec.NewAuthToken()
 		if err != nil {
 			return e.InternalServerError("", err)

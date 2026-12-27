@@ -1,11 +1,12 @@
 package handler_test
 
 import (
+	"bytes"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/stretchr/testify/assert"
@@ -32,8 +33,11 @@ func TestNormalizeInviteCode(t *testing.T) {
 // третий — отказ; код ожидания отдаёт заявку.
 func TestInviteAccept(t *testing.T) {
 	app := testutil.NewApp(t)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
 	app.OnServe().BindFunc(func(e *core.ServeEvent) error {
-		handler.InviteAccept(e.Router, pairs.New(app), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		handler.InviteAccept(e.Router, pairs.New(app), log)
+		handler.Waiting(e.Router, pairs.New(app), time.Now, log)
 		return e.Next()
 	})
 	_, owner := testutil.User(t, app, "invowner0000001")
@@ -56,6 +60,17 @@ func TestInviteAccept(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, status, "свой код")
 	status, res = accept(guest, "nope")
 	assert.Equal(t, http.StatusNotFound, status)
+
+	// Клиенты до обновления могли отправить полную ссылку.
+	status, _ = accept(guest, "https://sample.invalid/invite/YZ42QQ#s=sample-fragment&f=sample-id")
+	assert.Equal(t, http.StatusNotFound, status)
+	status, _ = testutil.Do(t, app, http.MethodPost, "/api/waiting/claim", guest, `{"code":"WAIT2345"}`)
+	assert.Equal(t, http.StatusNotFound, status)
+	assert.Contains(t, logs.String(), "invite accept")
+	assert.Contains(t, logs.String(), "waiting claim")
+	for _, marker := range []string{"HQ792S", "YZ42QQ", "WAIT2345", "sample.invalid", "sample-fragment", "sample-id"} {
+		assert.NotContains(t, logs.String(), marker)
+	}
 
 	status, res = accept(guest, "https://x/invite/hq792s")
 	require.Equal(t, http.StatusOK, status, res)

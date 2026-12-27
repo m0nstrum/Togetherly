@@ -12,8 +12,9 @@ import 'package:image_picker/image_picker.dart';
 import 'package:video_compress/video_compress.dart';
 
 import '../models/memory.dart';
+import '../models/memory_frames.dart';
 import '../services/locale_service.dart';
-import '../dict_strings.dart' show ruEn; // fork: D2
+import '../dict_strings.dart' show ruEn, trKey; // fork: D2
 import '../fork/memories/photo_batch.dart' show MemorySaveAborted; // fork: D2
 import '../fork/ui/feedback.dart'; // fork: D2
 import '../utils/photo_crop.dart';
@@ -60,12 +61,7 @@ typedef MemoryPhotoSaveCallback =
       required MemoryType type,
       required String title,
       required String caption,
-      List<String>? mediaPaths,
-
-      /// Кадры записи, которые остались после правки, в порядке показа.
-      /// Первый из них — обложка. Пусто у новой записи.
-      List<String>? keptUrls,
-      String? mediaPath,
+      required MemoryFrames frames,
       String? locationName,
       double? latitude,
       double? longitude,
@@ -103,12 +99,8 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   final _captionCtrl = TextEditingController();
   final _locationCtrl = TextEditingController();
 
-  // Единый список: фото и видео вместе
-  List<XFile> _media = [];
-
-  /// Кадры, которые уже лежат в записи. При правке они стоят в плёнке рядом
-  /// с только что выбранными, и порядок между ними общий.
-  List<String> _kept = [];
+  MemoryFrames _frames = MemoryFrames(const []);
+  int _placeRevision = 0;
   // Кэш превью для видео: path → thumbnail bytes
   final Map<String, Uint8List> _videoThumbs = {};
 
@@ -116,20 +108,15 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   double? _lng;
   bool _isAdult = false;
   bool _isSaving = false;
+  bool _preparing = false;
   bool _isLoadingLocation = false;
   DateTime? _customDate;
 
-  static bool _isVideo(XFile f) {
-    final ext = f.path.split('.').last.toLowerCase();
-    return ['mp4', 'mov', 'avi', 'mkv', 'webm', '3gp'].contains(ext);
-  }
-
-  // Авто-определяемый тип: есть фото → photo, только видео → video, пусто → text
   MemoryType get _effectiveType {
-    if (_media.isEmpty) return MemoryType.text;
-    final hasPhoto = _media.any((f) => !_isVideo(f));
-    if (hasPhoto) return MemoryType.photo;
-    return MemoryType.video;
+    if (_frames.isEmpty) return MemoryType.text;
+    return _frames.items.any((f) => !f.video)
+        ? MemoryType.photo
+        : MemoryType.video;
   }
 
   @override
@@ -144,7 +131,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
       _lng = pre.longitude;
       _isAdult = pre.isAdult;
       _customDate = pre.date;
-      _kept = [...pre.frames];
+      _frames = MemoryFrames.existing(pre.frames);
     }
     // Снимки, пережившие смерть процесса во время выбора: человек их уже
     // выбрал, заставлять его повторять — значит потерять их второй раз.
@@ -163,7 +150,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
     super.dispose();
   }
 
-  bool get _hasFrames => _media.isNotEmpty || _kept.isNotEmpty;
+  bool get _hasFrames => !_frames.isEmpty;
 
   /// Что писать поверх заливки темы: правило одно на всё приложение.
   Color get _onFill =>
@@ -171,6 +158,9 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
 
   bool get _canSave =>
       !_isSaving &&
+      !_preparing &&
+      !_frames.tooManyVideos &&
+      !_isLoadingLocation &&
       (_hasFrames ||
           _titleCtrl.text.trim().isNotEmpty ||
           _captionCtrl.text.trim().isNotEmpty);
@@ -192,6 +182,8 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
 
   /// Приём пачки файлов в форму: и от галереи, и от восстановления.
   Future<void> _acceptPicked(List<XFile> picked) async {
+    if (!mounted || _isSaving || _preparing) return;
+    setState(() => _preparing = true);
     try {
       // Потолок файла: 100 МБ обычно, 200 с Togetherly+. Проверяем ДО добавления
       // в форму — иначе тяжёлое видео уходило бы в очередь и висело там, получая
@@ -217,53 +209,60 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
         );
       }
       if (fits.isEmpty) return;
-      picked
-        ..clear()
-        ..addAll(fits);
-      setState(() => _media = [..._media, ...picked]);
-      if (_lat == null) {
-        final firstPhoto = picked.firstWhere(
-          (f) => !_isVideo(f),
-          orElse: () => picked.first,
-        );
-        if (!_isVideo(firstPhoto)) _tryExifGps(firstPhoto.path);
+      if (_isSaving) return;
+      final added = [
+        for (final f in fits) MemoryFrame.picked(f.path, mimeType: f.mimeType),
+      ];
+      if (widget.existing != null && added.any((f) => f.video)) {
+        _showError(trKey('memoryEditPhotosOnly'));
+        return;
       }
-      for (final f in picked) {
-        if (_isVideo(f) && !_videoThumbs.containsKey(f.path)) {
-          _generateVideoThumb(f.path);
+      setState(() => _frames = _frames.append(added));
+      if (_lat == null && _placeRevision == 0 && _frames.newPhotos.isNotEmpty) {
+        _tryExifGps(_frames.newPhotos.first);
+      }
+      for (final f in added) {
+        if (f.video && !_videoThumbs.containsKey(f.value)) {
+          _generateVideoThumb(f.value);
         }
       }
     } catch (e) {
       _showError(ForkFailure.of(e).text);
+    } finally {
+      if (mounted) setState(() => _preparing = false);
     }
   }
 
-  /// Кадрирование уже выбранного снимка. Пачку кроппером не гоняем: человек
-  /// выбирает сразу несколько кадров, и открывать редактор на каждый — пытка.
-  /// Поэтому обрезка идёт по требованию: тап по плитке или кнопка на кадре.
-  ///
-  /// Координаты снимка к этому моменту уже прочитаны (`_tryExifGps` при
-  /// выборе), а кроппер EXIF не сохраняет — иначе метка места пропадала бы
-  /// у каждого обрезанного фото.
-  Future<void> _cropAt(int index) async {
-    if (index < 0 || index >= _media.length) return;
-    final item = _media[index];
-    if (_isVideo(item)) return;
-    final path = await cropPhoto(item.path, accentColor: _cs.primary);
-    if (path == null || !mounted) return;
-    setState(() => _media[index] = XFile(path));
-  }
+  Future<void> _flipAt(int index) => _changePhoto(index, (path) async {
+    final result = await flipPhotoFile(path);
+    if (result == null && mounted) _showError(LocaleService.current.error);
+    return result;
+  });
 
-  /// Отражение снимка слева направо. Часть телефонов сохраняет селфи уже
-  /// зеркальным и без пометки — выправить такое сами мы не можем, поэтому
-  /// кадр переворачивает человек (обращение 187).
-  Future<void> _flipAt(int index) async {
-    if (index < 0 || index >= _media.length) return;
-    final item = _media[index];
-    if (_isVideo(item)) return;
-    final path = await flipPhotoFile(item.path);
-    if (path == null || !mounted) return;
-    setState(() => _media[index] = XFile(path));
+  Future<void> _changePhoto(
+    int index,
+    Future<String?> Function(String) change,
+  ) async {
+    if (_isSaving || index >= _frames.items.length) return;
+    final frame = _frames.items[index];
+    if (frame.video || frame.stored) return;
+    if (_preparing) return;
+    setState(() => _preparing = true);
+    String? path;
+    try {
+      path = await change(frame.value);
+    } catch (e) {
+      _showError(ForkFailure.of(e).text);
+      return;
+    } finally {
+      if (mounted) setState(() => _preparing = false);
+    }
+    if (!mounted || path == null || _isSaving) return;
+    final at = _frames.items.indexOf(frame);
+    if (at < 0) return;
+    final items = [..._frames.items];
+    items[at] = MemoryFrame.picked(path);
+    setState(() => _frames = MemoryFrames(items));
   }
 
   Future<void> _generateVideoThumb(String path) async {
@@ -280,10 +279,16 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   }
 
   Future<void> _tryExifGps(String path) async {
+    final revision = _placeRevision;
+    bool present() =>
+        mounted &&
+        !_isSaving &&
+        revision == _placeRevision &&
+        _frames.newPhotos.contains(path);
     final coords = await _extractExifGps(path);
-    if (coords == null || !mounted) return;
+    if (coords == null || !present()) return;
     final addr = await _reverseGeocode(coords.$1, coords.$2);
-    if (!mounted) return;
+    if (!mounted || !present()) return;
     setState(() {
       _lat = coords.$1;
       _lng = coords.$2;
@@ -294,6 +299,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   // ── Location ────────────────────────────────────────────────────────────────
 
   Future<void> _useCurrentLocation() async {
+    _placeRevision++;
     setState(() => _isLoadingLocation = true);
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
@@ -325,6 +331,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   }
 
   Future<void> _pickOnMap() async {
+    _placeRevision++;
     final result = await Navigator.push<Map<String, dynamic>>(
       context,
       MaterialPageRoute(
@@ -343,6 +350,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   }
 
   void _clearLocation() => setState(() {
+    _placeRevision++;
     _lat = null;
     _lng = null;
     _locationCtrl.clear();
@@ -353,20 +361,13 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   Future<void> _save() async {
     if (!_canSave) return;
     setState(() => _isSaving = true);
-    final photos = _media.where((f) => !_isVideo(f)).toList();
-    final videos = _media.where((f) => _isVideo(f)).toList();
-    // fork: D2 — форма закрывается только после успешного сохранения; при
-    // сбое остаётся открытой с введённым и кадрами.
+    final route = ModalRoute.of(context);
     try {
       await widget.onSave(
         type: _effectiveType,
         title: _titleCtrl.text.trim(),
         caption: _captionCtrl.text.trim(),
-        mediaPaths: photos.isNotEmpty
-            ? photos.map((f) => f.path).toList()
-            : null,
-        keptUrls: _kept.isEmpty ? null : List<String>.from(_kept),
-        mediaPath: videos.isNotEmpty ? videos.first.path : null,
+        frames: _frames,
         locationName: _locationCtrl.text.trim().isEmpty
             ? null
             : _locationCtrl.text.trim(),
@@ -375,7 +376,13 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
         isAdult: _isAdult,
         customDate: _customDate,
       );
-      if (mounted) Navigator.pop(context);
+      if (mounted && route != null && route.isActive) {
+        if (route.isCurrent) {
+          Navigator.pop(context);
+        } else {
+          Navigator.of(context).removeRoute(route);
+        }
+      }
     } on MemorySaveAborted {
       // Причина уже названа (или человек отказался): форма остаётся.
       if (mounted) setState(() => _isSaving = false);
@@ -407,7 +414,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   Widget build(BuildContext context) {
     final cs = _cs;
     final media = MediaQuery.of(context);
-
+    final compact = media.size.width < 360 || media.textScaler.scale(16) > 21;
     return Theme(
       data: ProfileTheme.data(cs),
       child: Scaffold(
@@ -415,86 +422,109 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
         // Экран записи один на всё: под новую запись он открывается пустым,
         // из готовой — карандашом в шапке пина. Кадры не обрезаются: обложка
         // стоит целиком, в своей пропорции, остальные идут плёнкой под ней.
-        // Кнопки лежат поверх прокрутки, а не отдельной полосой: у полосы
-        // непрозрачный фон, и под ней виднелась обрезанная карточка.
-        body: Stack(
-          children: [
-            Column(
-              children: [
-                SizedBox(height: media.padding.top + 8),
-                _formBar(cs),
-                Expanded(
-                  child: SingleChildScrollView(
+        body: PopScope(
+          canPop: !_isSaving,
+          child: AbsorbPointer(
+            absorbing: _isSaving || _preparing,
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: Column(
+                      children: [
+                        SizedBox(height: media.padding.top + 8),
+                        _formBar(cs),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            padding: EdgeInsets.fromLTRB(12, 6, 12, 10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _formMedia(cs),
+                                const SizedBox(height: 10),
+                                _formHint(cs),
+                                const SizedBox(height: 12),
+                                _formFields(cs),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
                     padding: EdgeInsets.fromLTRB(
                       12,
                       6,
                       12,
-                      108 + media.padding.bottom,
+                      media.padding.bottom + 12,
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                    child: Row(
                       children: [
-                        _formMedia(cs),
-                        const SizedBox(height: 10),
-                        _formHint(cs),
-                        const SizedBox(height: 12),
-                        _formFields(cs),
+                        // Галерея и камера — смежной парой, как у кнопки сохранения.
+                        Row(
+                          children: [
+                            _formRound(
+                              cs,
+                              size: compact ? 48 : 64,
+                              icon: Icons.add_photo_alternate_rounded,
+                              onTap: _pickMedia,
+                              radius: const BorderRadius.horizontal(
+                                left: Radius.circular(32),
+                                right: Radius.circular(10),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            _formRound(
+                              cs,
+                              size: compact ? 48 : 64,
+                              icon: Icons.photo_camera_rounded,
+                              onTap: _pickFromCamera,
+                              radius: const BorderRadius.horizontal(
+                                left: Radius.circular(10),
+                                right: Radius.circular(32),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: _canSave ? _save : null,
+                            icon: _isSaving || _preparing
+                                ? const SizedBox.square(
+                                    dimension: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : compact
+                                ? null
+                                : const Icon(Icons.check_rounded, size: 22),
+                            label: Text(LocaleService.current.save),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 10,
+                              ),
+                              minimumSize: Size.fromHeight(compact ? 52 : 64),
+                              textStyle: const TextStyle(
+                                fontFamily: ProfileTheme.bodyFont,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
                       ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: media.padding.bottom + 12,
-              child: Row(
-                children: [
-                  // Галерея и камера — смежной парой, как у кнопки сохранения.
-                  Row(
-                    children: [
-                      _formRound(
-                        cs,
-                        icon: Icons.add_photo_alternate_rounded,
-                        onTap: _pickMedia,
-                        radius: const BorderRadius.horizontal(
-                          left: Radius.circular(32),
-                          right: Radius.circular(10),
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      _formRound(
-                        cs,
-                        icon: Icons.photo_camera_rounded,
-                        onTap: _pickFromCamera,
-                        radius: const BorderRadius.horizontal(
-                          left: Radius.circular(10),
-                          right: Radius.circular(32),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: _canSave ? _save : null,
-                      icon: const Icon(Icons.check_rounded, size: 22),
-                      label: Text(LocaleService.current.save),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size.fromHeight(64),
-                        textStyle: const TextStyle(
-                          fontFamily: ProfileTheme.bodyFont,
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
                     ),
                   ),
                 ],
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -517,7 +547,14 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
         child: SizedBox(
           width: size,
           height: size,
-          child: Icon(icon, size: size > 56 ? 26 : 22, color: cs.onSurface),
+          child: Icon(
+            icon,
+            semanticLabel: icon == Icons.photo_camera_rounded
+                ? LocaleService.current.camera
+                : LocaleService.current.gallery,
+            size: size > 56 ? 26 : 22,
+            color: cs.onSurface,
+          ),
         ),
       ),
     );
@@ -527,8 +564,10 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   /// видно, что открыто; место занимает то, что правда полезно.
   Widget _formBar(ColorScheme cs) {
     // Считаем и прежние кадры записи, и только что выбранные.
-    final total = _kept.length + _media.length;
-    final label = total == 0
+    final total = _frames.items.length;
+    final label = widget.existing != null
+        ? LocaleService.current.editMemory
+        : total == 0
         ? LocaleService.current.newMemoryDraft
         : '${LocaleService.current.newMemoryDraft} · '
               '$total ${LocaleService.current.photosUnit(total)}';
@@ -548,7 +587,9 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
         onTap: _pickMedia,
         child: Container(
           width: double.infinity,
-          height: 220,
+          constraints: const BoxConstraints(minHeight: 220),
+          padding: const EdgeInsets.all(16),
+          alignment: Alignment.center,
           decoration: BoxDecoration(
             color: cs.surfaceContainerHigh,
             borderRadius: BorderRadius.circular(22),
@@ -564,6 +605,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
               const SizedBox(height: 8),
               Text(
                 LocaleService.current.addPhotoOrVideo,
+                textAlign: TextAlign.center,
                 style: AppFonts.onest(
                   size: 15,
                   weight: 600,
@@ -577,11 +619,11 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
     }
     // Кадры записи идут одним рядом: сперва прежние (при правке), затем
     // только что выбранные. Обложка — первый в этом ряду.
-    final keptCount = _kept.length;
-    final total = keptCount + _media.length;
+    final total = _frames.items.length;
     Widget frameAt(int i, double height, {bool cover = false}) {
-      if (i < keptCount) {
-        final url = _kept[i];
+      final frame = _frames.items[i];
+      if (frame.stored) {
+        final url = frame.value;
         return cover
             ? AspectCover(url: url, radius: 22, maxHeight: 400)
             : FilmFrame(
@@ -591,8 +633,8 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
                 onLongPress: () => _removeAt(i),
               );
       }
-      final file = _media[i - keptCount];
-      if (_isVideo(file)) {
+      final file = File(frame.value);
+      if (frame.video) {
         return ClipRRect(
           borderRadius: BorderRadius.circular(cover ? 22 : 8),
           child: cover
@@ -601,7 +643,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
                   child: _videoPreviewWidget(file.path),
                 )
               : GestureDetector(
-                  onTap: () => _makeCover(i),
+                  onTap: null,
                   onLongPress: () => _removeAt(i),
                   child: SizedBox(
                     width: 92,
@@ -636,6 +678,28 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
           child: Stack(
             children: [
               frameAt(0, 0, cover: true),
+              if (!_frames.items.first.video && !_frames.items.first.stored)
+                Positioned(
+                  left: 6,
+                  top: 6,
+                  child: Row(
+                    children: [
+                      IconButton.filledTonal(
+                        tooltip: LocaleService.current.cropPhotoAction,
+                        icon: const Icon(Icons.crop_rounded),
+                        onPressed: () => _changePhoto(
+                          0,
+                          (path) => cropPhoto(path, accentColor: cs.primary),
+                        ),
+                      ),
+                      IconButton.filledTonal(
+                        tooltip: LocaleService.current.flipPhoto,
+                        icon: const Icon(Icons.flip_rounded),
+                        onPressed: () => _flipAt(0),
+                      ),
+                    ],
+                  ),
+                ),
               Positioned(
                 left: 10,
                 bottom: 10,
@@ -673,8 +737,8 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
                   child: InkWell(
                     onTap: () => _removeAt(0),
                     child: SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 48,
+                      height: 48,
                       child: Icon(
                         Icons.close_rounded,
                         size: 20,
@@ -739,30 +803,17 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   }
 
   /// Поставить кадр обложкой: он уходит в начало ряда, прежний сдвигается.
-  void _makeCover(int index) {
-    setState(() {
-      if (index < _kept.length) {
-        final x = _kept.removeAt(index);
-        _kept.insert(0, x);
-      } else {
-        final i = index - _kept.length;
-        final x = _media.removeAt(i);
-        if (_kept.isEmpty) {
-          _media.insert(0, x);
-        } else {
-          // Новый кадр становится обложкой только вместе с переездом в
-          // начало общего ряда: прежние кадры уступают ему место.
-          _media.insert(0, x);
-          _kept = [];
-          _media = [x, ..._media.where((f) => f != x)];
-        }
-      }
-    });
-  }
+  void _makeCover(int index) => setState(() => _frames = _frames.cover(index));
 
   /// Подсказка под плёнкой: что делают касание и долгое нажатие.
   Widget _formHint(ColorScheme cs) {
-    if (_media.isEmpty) return const SizedBox.shrink();
+    if (_frames.tooManyVideos) {
+      return Semantics(
+        liveRegion: true,
+        child: Text(trKey('memoryOneVideo'), style: TextStyle(color: cs.error)),
+      );
+    }
+    if (_frames.items.length < 2) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6),
       child: Row(
@@ -833,7 +884,9 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
           icon: Icons.place_rounded,
           label: LocaleService.current.placeLabelForm,
           value: _locationCtrl.text.isEmpty
-              ? LocaleService.current.placeHintForm
+              ? (_hasPlace
+                    ? '${_lat!.toStringAsFixed(3)}, ${_lng!.toStringAsFixed(3)}'
+                    : LocaleService.current.placeHintForm)
               : _locationCtrl.text,
           chevron: true,
           onTap: _showPlaceSheet,
@@ -967,16 +1020,7 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
   }
 
   /// Убрать кадр из записи — по общему ряду: сперва прежние, затем новые.
-  void _removeAt(int index) {
-    setState(() {
-      if (index < _kept.length) {
-        _kept.removeAt(index);
-        return;
-      }
-      final i = index - _kept.length;
-      if (i >= 0 && i < _media.length) _media.removeAt(i);
-    });
-  }
+  void _removeAt(int index) => setState(() => _frames = _frames.remove(index));
 
   /// Снять кадр камерой и положить в запись.
   Future<void> _pickFromCamera() async {
@@ -985,409 +1029,6 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
       intent: kPickIntentMemory,
     );
     if (shot != null) await _acceptPicked([shot]);
-  }
-
-  // ── Кадр ───────────────────────────────────────────────────────────────────
-
-  Widget _buildHero(ColorScheme cs) {
-    if (_media.isEmpty) {
-      // Пустой кадр зовёт сам собой: тональная плоскость во всю ширину вместо
-      // прямоугольника с пунктиром — обводок на экране нет вовсе.
-      return GestureDetector(
-        onTap: _pickMedia,
-        child: Container(
-          color: cs.surfaceContainerHigh,
-          alignment: Alignment.center,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 76,
-                height: 76,
-                decoration: BoxDecoration(
-                  color: cs.primaryContainer,
-                  borderRadius: BorderRadius.circular(26),
-                ),
-                alignment: Alignment.center,
-                child: Icon(
-                  Icons.add_photo_alternate_rounded,
-                  size: 34,
-                  color: cs.onPrimaryContainer,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                LocaleService.current.photoVideo,
-                style: TextStyle(
-                  fontFamily: ProfileTheme.displayFont,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  color: cs.onSurface,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                LocaleService.current.optionalTapToSelect,
-                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    final first = _media.first;
-    final isFirstVideo = _isVideo(first);
-    return GestureDetector(
-      onTap: _pickMedia,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (isFirstVideo)
-            _videoPreviewWidget(first.path, fit: BoxFit.cover)
-          else
-            Image.file(File(first.path), fit: BoxFit.cover),
-          if (isFirstVideo)
-            const Center(
-              child: Icon(
-                Icons.play_circle_filled_rounded,
-                color: Colors.white,
-                size: 56,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// Кружок поверх фотографии. Полупрозрачная подложка нужна, чтобы крестик
-  /// читался и на светлом кадре, и на тёмном.
-  Widget _glassButton(
-    ColorScheme cs, {
-    required IconData icon,
-    required VoidCallback onTap,
-  }) {
-    return Material(
-      color: cs.inverseSurface.withValues(alpha: 0.55),
-      shape: const CircleBorder(),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Icon(icon, size: 22, color: cs.onInverseSurface),
-        ),
-      ),
-    );
-  }
-
-  Widget _glassPill(ColorScheme cs, String text) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-      decoration: BoxDecoration(
-        color: cs.inverseSurface.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: cs.onInverseSurface,
-        ),
-      ),
-    );
-  }
-
-  // ── Лист с полями ─────────────────────────────────────────────────────────
-
-  Widget _buildSheet(ColorScheme cs, MediaQueryData media) {
-    final s = LocaleService.current;
-    return Container(
-      decoration: BoxDecoration(
-        color: cs.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      ),
-      child: Column(
-        children: [
-          const SizedBox(height: 10),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: cs.outlineVariant,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          Expanded(
-            child: SingleChildScrollView(
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-              padding: EdgeInsets.fromLTRB(
-                16,
-                14,
-                16,
-                media.padding.bottom + 96,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (_media.isNotEmpty) ...[
-                    _buildThumbRow(cs),
-                    // Про обрезку иначе не догадаются: тап по миниатюре
-                    // выглядит как выбор, а не как вход в редактор.
-                    if (_media.any((m) => !_isVideo(m))) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        LocaleService.current.cropPhotoHint,
-                        style: TextStyle(
-                          fontFamily: ProfileTheme.bodyFont,
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                  ],
-                  _buildTitleField(s),
-                  const SizedBox(height: 10),
-                  _buildCaptionField(s),
-                  const SizedBox(height: 14),
-                  _buildMetaChips(cs, s),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Лента миниатюр. Плитка добавления — такая же по форме и размеру, как
-  /// кадры: ряд читается лентой, а не «две картинки и дырка с плюсом».
-  Widget _buildThumbRow(ColorScheme cs) {
-    return SizedBox(
-      height: 64,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: _media.length + 1,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (_, i) {
-          if (i == _media.length) {
-            return Material(
-              color: cs.primaryContainer,
-              borderRadius: BorderRadius.circular(18),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: _pickMedia,
-                child: SizedBox(
-                  width: 64,
-                  height: 64,
-                  child: Icon(
-                    Icons.photo_library_rounded,
-                    size: 24,
-                    color: cs.onPrimaryContainer,
-                  ),
-                ),
-              ),
-            );
-          }
-          final item = _media[i];
-          final isVid = _isVideo(item);
-          return SizedBox(
-            width: 64,
-            height: 64,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                GestureDetector(
-                  onTap: isVid ? null : () => _cropAt(i),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(18),
-                    child: isVid
-                        ? _videoPreviewWidget(item.path, width: 64, height: 64)
-                        : Image.file(
-                            File(item.path),
-                            key: ValueKey(item.path),
-                            width: 64,
-                            height: 64,
-                            fit: BoxFit.cover,
-                          ),
-                  ),
-                ),
-                if (isVid)
-                  const Positioned.fill(
-                    child: Center(
-                      child: Icon(
-                        Icons.play_circle_filled_rounded,
-                        color: Colors.white70,
-                        size: 22,
-                      ),
-                    ),
-                  ),
-                if (!isVid)
-                  Positioned(
-                    left: -4,
-                    bottom: -4,
-                    child: Semantics(
-                      button: true,
-                      label: LocaleService.current.flipPhoto,
-                      child: GestureDetector(
-                        onTap: () => _flipAt(i),
-                        child: Container(
-                          width: 22,
-                          height: 22,
-                          decoration: BoxDecoration(
-                            color: cs.inverseSurface,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            Icons.flip_rounded,
-                            size: 14,
-                            color: cs.onInverseSurface,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                Positioned(
-                  top: -4,
-                  right: -4,
-                  child: GestureDetector(
-                    onTap: () => setState(() => _media.removeAt(i)),
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        color: cs.inverseSurface,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 14,
-                        color: cs.onInverseSurface,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  // ── Метки: место, дата, 18+ ───────────────────────────────────────────────
-
-  /// Три чипа вместо двух блоков формы. Пустой зовёт, заполненный показывает
-  /// значение и снимается крестиком — экран из-за них больше не растёт.
-  Widget _buildMetaChips(ColorScheme cs, AppStrings s) {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        _metaChip(
-          cs: cs,
-          icon: Icons.location_on_rounded,
-          label: _hasPlace
-              ? (_locationCtrl.text.isNotEmpty
-                    ? _locationCtrl.text
-                    : '${_lat!.toStringAsFixed(3)}, ${_lng!.toStringAsFixed(3)}')
-              : s.location,
-          filled: _hasPlace,
-          accent: true,
-          loading: _isLoadingLocation,
-          onTap: _showPlaceSheet,
-          onClear: _hasPlace ? _clearLocation : null,
-        ),
-        _metaChip(
-          cs: cs,
-          icon: Icons.schedule_rounded,
-          label: _customDate == null
-              ? s.dateNowLabel
-              : _formatCustomDate(_customDate!),
-          filled: _customDate != null,
-          onTap: _pickCustomDate,
-          onClear: _customDate == null
-              ? null
-              : () => setState(() => _customDate = null),
-        ),
-        _metaChip(
-          cs: cs,
-          icon: _isAdult ? Icons.lock_rounded : Icons.lock_open_rounded,
-          label: s.adultContent,
-          filled: _isAdult,
-          onTap: () => setState(() => _isAdult = !_isAdult),
-        ),
-      ],
-    );
-  }
-
-  Widget _metaChip({
-    required ColorScheme cs,
-    required IconData icon,
-    required String label,
-    required bool filled,
-    required VoidCallback onTap,
-    bool accent = false,
-    bool loading = false,
-    VoidCallback? onClear,
-  }) {
-    final bg = !filled
-        ? cs.surfaceContainerHigh
-        : (accent ? cs.primaryContainer : cs.secondaryContainer);
-    final fg = !filled
-        ? cs.onSurface
-        : (accent ? cs.onPrimaryContainer : cs.onSecondaryContainer);
-    return Material(
-      color: bg,
-      borderRadius: BorderRadius.circular(999),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(14, 9, onClear == null ? 15 : 8, 9),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (loading)
-                SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: fg),
-                )
-              else
-                Icon(icon, size: 18, color: fg),
-              const SizedBox(width: 7),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 180),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
-                  ),
-                ),
-              ),
-              if (onClear != null) ...[
-                const SizedBox(width: 4),
-                GestureDetector(
-                  onTap: onClear,
-                  child: Padding(
-                    padding: const EdgeInsets.all(3),
-                    child: Icon(Icons.close_rounded, size: 16, color: fg),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
   }
 
   /// Лист выбора места. Обе кнопки — роли схемы: зелёная «На карте» была
@@ -1407,6 +1048,16 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (_hasPlace || _locationCtrl.text.isNotEmpty)
+                  _placeRow(
+                    cs: cs,
+                    icon: Icons.location_off_outlined,
+                    title: LocaleService.current.clear,
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _clearLocation();
+                    },
+                  ),
                 _placeRow(
                   cs: cs,
                   icon: Icons.my_location_rounded,
@@ -1519,48 +1170,6 @@ class _MemoryPhotoFormScreenState extends State<MemoryPhotoFormScreen> {
 
   /// Поля стоят на заливке, без единой линии: подпись отличается от описания
   /// плотностью фона и весом текста.
-  InputDecoration _fieldDeco(String label, {Color? fill}) {
-    final cs = _cs;
-    final shape = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(20),
-      borderSide: BorderSide.none,
-    );
-    return InputDecoration(
-      labelText: label,
-      floatingLabelStyle: TextStyle(
-        color: cs.primary,
-        fontWeight: FontWeight.w600,
-      ),
-      filled: true,
-      fillColor: fill ?? cs.surfaceContainerHigh,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-      border: shape,
-      enabledBorder: shape,
-      focusedBorder: shape,
-    );
-  }
-
-  Widget _buildTitleField(AppStrings s) {
-    return TextField(
-      controller: _titleCtrl,
-      onChanged: (_) => setState(() {}),
-      textCapitalization: TextCapitalization.sentences,
-      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
-      decoration: _fieldDeco(s.titleOptional),
-    );
-  }
-
-  Widget _buildCaptionField(AppStrings s) {
-    return TextField(
-      controller: _captionCtrl,
-      onChanged: (_) => setState(() {}),
-      maxLines: 4,
-      minLines: 2,
-      textCapitalization: TextCapitalization.sentences,
-      decoration: _fieldDeco(s.descriptionOptional, fill: _cs.surfaceContainer),
-    );
-  }
-
   // Виджет превью видео: показывает кэшированный thumb или тёмный фон
   Widget _videoPreviewWidget(
     String path, {

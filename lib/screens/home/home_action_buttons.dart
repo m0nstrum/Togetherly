@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import '../../dict_strings.dart';
+import '../../services/locale_service.dart';
 import '../../models/home_layout.dart';
 import '../../widgets/mood_image.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../../theme/app_theme.dart';
+import '../../utils/readable_text.dart';
 import '../../widgets/common/animations.dart';
 
 /// Ряд быстрых кнопок под таймером: рисование, настроение, календарь, фото.
@@ -105,7 +108,7 @@ class HomeActionButtons extends StatelessWidget {
             _pillMinWidth,
             _pillMaxWidth,
           );
-          final height = width * _pillRatio;
+          final height = (width * _pillRatio).clamp(98.0, 118.0);
 
           return Row(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -173,7 +176,7 @@ class HomeActionButtons extends StatelessWidget {
             _pillMinWidth,
             _pillMaxWidth,
           );
-          final height = width * _pillRatio;
+          final height = (width * _pillRatio).clamp(98.0, 118.0);
           double dip(int i) {
             if (n < 3) return 0;
             // Четыре — та же дуга, что у полного ряда.
@@ -186,6 +189,7 @@ class HomeActionButtons extends StatelessWidget {
           Widget button(HomeAction a, int i) => switch (a) {
             HomeAction.draw => _pillButton(
               index: i,
+              enabled: isPaired,
               svgIcon: _drawSvg,
               onTap: onDraw,
               width: width,
@@ -194,6 +198,7 @@ class HomeActionButtons extends StatelessWidget {
             ),
             HomeAction.mood => _pillButton(
               index: i,
+              enabled: isPaired,
               svgIcon: _moodSvg,
               onTap: onMood,
               moodImagePath: myMoodImagePath,
@@ -203,6 +208,7 @@ class HomeActionButtons extends StatelessWidget {
             ),
             HomeAction.calendar => _pillButton(
               index: i,
+              enabled: isPaired,
               svgIcon: _calendarSvg,
               onTap: onCalendar,
               width: width,
@@ -211,6 +217,7 @@ class HomeActionButtons extends StatelessWidget {
             ),
             HomeAction.post => _pillButton(
               index: i,
+              enabled: isPaired,
               svgIcon: _postSvg,
               onTap: onPost,
               onLongPress: onPostHold,
@@ -256,39 +263,125 @@ class HomeActionButtons extends StatelessWidget {
     // передаёт свою дугу сам.
     final double shift = dy ?? ((index == 1 || index == 2) ? _bend : 0.0);
 
-    return Transform.translate(
-      key: key,
-      offset: Offset(0, shift),
-      child: Opacity(
-        opacity: opacity,
-        child: QuickTapScale(
-          onTap: enabled ? (onTap ?? () {}) : null,
-          onLongPress: enabled ? onLongPress : null,
-          scale: 0.92,
+    final strings = LocaleService.current;
+    final label = switch (svgIcon) {
+      _calendarSvg => strings.calendar,
+      _moodSvg => strings.mood,
+      _drawSvg => strings.draw,
+      _ => strings.camera,
+    };
+    final surface = fill ?? (theme.isDark ? theme.cardSurface : Colors.white);
+    var accent = iconColor ?? theme.primary;
+    if (contrastRatio(accent, surface) < 3) {
+      final readable = readableTextOn(surface);
+      for (var i = 0; i < 10 && contrastRatio(accent, surface) < 3; i++) {
+        accent = Color.lerp(accent, readable, .12)!;
+      }
+    }
+    if (svgIcon == _postSvg && onLongPress != null) {
+      Widget action(
+        String label,
+        Widget icon,
+        VoidCallback? tap, {
+        VoidCallback? hold,
+      }) {
+        return Expanded(
+          child: Semantics(
+            container: true,
+            excludeSemantics: true,
+            label: label,
+            button: true,
+            enabled: enabled,
+            onTap: enabled ? tap : null,
+            child: QuickTapScale(
+              onTap: enabled ? tap : null,
+              onLongPress: enabled ? hold : null,
+              child: Center(child: icon),
+            ),
+          ),
+        );
+      }
+
+      // Keep the camera tap and long press, and give video its own target
+      // even when a person cannot perform a sustained gesture.
+      return Transform.translate(
+        key: key,
+        offset: Offset(0, shift),
+        child: Opacity(
+          opacity: opacity,
           child: Container(
             width: width,
             height: height,
             decoration: BoxDecoration(
-              // Светлая тема — чистый белый: тональный surfaceContainerHigh
-              // (его отдаёт cardSurface) выглядел на бледном фоне грязно-серым.
-              // Тёмная остаётся на поверхности карточки, там белый бы слепил.
-              color: fill ?? (theme.isDark ? theme.cardSurface : Colors.white),
+              color: surface,
               borderRadius: BorderRadius.circular(100),
             ),
-            child: Center(
-              child: SizedBox(
-                width: 30,
-                height: 30,
-                child: hasMoodImage
-                    ? ClipOval(
-                        child: MoodImage(
-                          moodImagePath,
-                          width: 30,
-                          height: 30,
-                          fit: BoxFit.cover,
-                        ),
-                      )
-                    : _svgIcon(svgIcon, 30, iconColor ?? theme.primary),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                action(
+                  label,
+                  _svgIcon(svgIcon, 27, accent),
+                  onTap,
+                  hold: onLongPress,
+                ),
+                Divider(
+                  height: 1,
+                  indent: 10,
+                  endIndent: 10,
+                  color: accent.withValues(alpha: .28),
+                ),
+                action(
+                  trKey('snapRecord'),
+                  Icon(Icons.videocam_rounded, size: 29, color: accent),
+                  onLongPress,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    return Transform.translate(
+      key: key,
+      offset: Offset(0, shift),
+      child: Semantics(
+        excludeSemantics: true,
+        label: label,
+        button: true,
+        enabled: enabled,
+        onTap: enabled ? onTap : null,
+        child: Opacity(
+          opacity: opacity,
+          child: QuickTapScale(
+            onTap: enabled ? (onTap ?? () {}) : null,
+            onLongPress: enabled ? onLongPress : null,
+            scale: 0.92,
+            child: Container(
+              width: width,
+              height: height,
+              decoration: BoxDecoration(
+                // Светлая тема — чистый белый: тональный surfaceContainerHigh
+                // (его отдаёт cardSurface) выглядел на бледном фоне грязно-серым.
+                // Тёмная остаётся на поверхности карточки, там белый бы слепил.
+                color: surface,
+                borderRadius: BorderRadius.circular(100),
+              ),
+              child: Center(
+                child: SizedBox(
+                  width: 30,
+                  height: 30,
+                  child: hasMoodImage
+                      ? ClipOval(
+                          child: MoodImage(
+                            moodImagePath,
+                            width: 30,
+                            height: 30,
+                            fit: BoxFit.cover,
+                          ),
+                        )
+                      : _svgIcon(svgIcon, 30, accent),
+                ),
               ),
             ),
           ),

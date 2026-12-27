@@ -59,11 +59,8 @@ func InviteAccept(r *router.Router[*core.RequestEvent], svc *pairs.Service, log 
 		code := NormalizeInviteCode(body.Code)
 		// Отказы пишем сами: иначе жалоба «код не работает» разбирается вслепую.
 		deny := func(status int, message, why string) error {
-			args := []any{"why", why, "code", code, "uid", me}
-			if strings.ToUpper(strings.TrimSpace(body.Code)) != code {
-				args = append(args, "raw", body.Code)
-			}
-			log.Warn("invite accept: отказ", args...)
+			// Старый клиент может прислать ссылку целиком, включая секрет после #.
+			log.Warn("invite accept: отказ", "why", why, "status", status)
 			return e.JSON(status, map[string]any{"success": false, "message": message})
 		}
 		if code == "" {
@@ -107,7 +104,7 @@ func InviteAccept(r *router.Router[*core.RequestEvent], svc *pairs.Service, log 
 			OwnerName: ownerName, OwnerAvatar: ownerAvatar, MyName: myName, MyAvatar: myAvatar,
 		})
 		if err != nil {
-			log.Error("invite accept", "uid", me, "err", err)
+			log.Error("invite accept: ошибка сервиса")
 			return deny(http.StatusInternalServerError, "Не удалось принять код", "сбой приёма")
 		}
 		if !res.Success {
@@ -115,12 +112,12 @@ func InviteAccept(r *router.Router[*core.RequestEvent], svc *pairs.Service, log 
 			if msg == "" {
 				msg = "Не удалось принять код"
 			}
-			return deny(http.StatusBadRequest, msg, msg)
+			return deny(http.StatusBadRequest, msg, "вход в пару отклонён")
 		}
 		if rec.GetString("group_id") != res.PairID {
 			rec.Set("group_id", res.PairID)
 			if err := e.App.Save(rec); err != nil {
-				log.Warn("invite accept: код не привязан к паре", "code", code, "err", err)
+				log.Warn("invite accept: код не привязан к паре")
 			}
 		}
 		return e.JSON(http.StatusOK, res)

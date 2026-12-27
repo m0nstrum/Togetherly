@@ -10,6 +10,7 @@ import '../utils/pair_time.dart';
 import 'daily_task_service.dart';
 import 'level_service.dart';
 import 'offline/local_store.dart';
+import 'offline/memory_edits.dart';
 import 'offline/outbox_service.dart';
 import 'offline/pb_id.dart';
 import 'pb_auth_service.dart';
@@ -36,6 +37,7 @@ class MemoryRepository {
   final OutboxService _outbox = OutboxService.instance;
 
   String? get _uid => PocketBaseService().userId;
+  MemoryEdits get _edits => MemoryEdits(() => _uid);
 
   // ── Лента ────────────────────────────────────────────────────────────────
   /// Живая лента группы (новые сверху), soft-deleted скрыты. Из локального кэша.
@@ -138,6 +140,7 @@ class MemoryRepository {
     /// Иначе утреннее сообщение в виджете отмечало «Вспомни любимый момент»,
     /// хотя на задание никто не отвечал (обращение 236, 05.10.2026).
     bool countsForDailyTask = true,
+    bool Function()? active,
   }) async {
     final uid = _uid;
     if (uid == null || groupId.isEmpty) {
@@ -202,17 +205,15 @@ class MemoryRepository {
       // отвечали, а закрытие строки на главной идёт своим путём ниже.
       dailyTaskId: dailyTaskId,
     );
-    // 1) оптимистично в кэш → лента показывает сразу (и офлайн)
-    await _cache.upsertRaw('memories', memory.id, _row(groupId, memory));
-    // 2) в очередь: только сама запись. `memories_count` ведёт сервер
-    // (bindCounters по create/delete в `memories`) — пока цифру считал клиент
-    // отдельной операцией очереди, любая её потеря расходилась с лентой
-    // навсегда: у каждой четвёртой пары «воспоминаний 2, показывает 1».
-    await _outbox.enqueue('memoryUpsert', {
-      'groupId': groupId,
-      'id': memory.id,
-      'data': memory.toJson(),
-    });
+    // Кэш, очередь и проверка владельца образуют одну операцию.
+    // Счётчик ведёт сервер по факту создания или удаления.
+    final edits = MemoryEdits(() => _uid, allowed: active);
+    final saved = await edits.save(
+      id: memory.id,
+      groupId: groupId,
+      build: (old) => old == null ? _row(groupId, memory) : null,
+    );
+    if (!saved || !edits.active) return null;
     // XP/аналитика — best-effort (онлайн); офлайн просто не начислится.
     unawaited(LevelService.instance.award(XpAction.addMemory));
     // Задание дня закрывается тем же пином: тип совпал — задание засчитано,
@@ -231,7 +232,7 @@ class MemoryRepository {
 
   /// Частичное редактирование: RMW по кэшированной карте `data`, оптимистично в
   /// кэш + полный upsert в очередь.
-  Future<void> update({
+  Future<bool> update({
     required String groupId,
     required String memoryId,
     String? title,
@@ -251,64 +252,83 @@ class MemoryRepository {
     bool? isAdult,
     bool? isSecret,
     DateTime? customDate,
+    bool replacePlace = false,
+    bool Function()? active,
   }) async {
-    var cached = await _cache.getRecord('memories', memoryId);
-    if (cached == null) {
-      // Нет в кэше (напр. дип-линк) — подтягиваем с сервера (только онлайн).
+    final edits = MemoryEdits(() => _uid, allowed: active);
+    if (!edits.active) return false;
+    Map<String, dynamic>? fallback;
+    // Диплинк может открыть запись до первой выдачи ленты.
+    if (await _cache.getRecord('memories', memoryId) == null) {
+      if (!edits.active || _outbox.isPending('memories', memoryId))
+        return false;
       final rec = await _data.loadMemoryById(memoryId);
-      if (rec == null) return;
-      await _cache.upsert('memories', rec);
-      cached = await _cache.getRecord('memories', memoryId);
-      if (cached == null) return;
+      if (rec == null ||
+          !edits.active ||
+          _outbox.isPending('memories', memoryId))
+        return false;
+      fallback = rec.toJson();
     }
-    final row = Map<String, dynamic>.from(cached.data);
-    final map = (row['data'] is Map)
-        ? Map<String, dynamic>.from(row['data'] as Map)
-        : <String, dynamic>{};
-    void put(String k, dynamic v) {
-      if (v != null) map[k] = v;
-    }
+    return edits.save(
+      id: memoryId,
+      groupId: groupId,
+      build: (latest) {
+        final row = latest ?? fallback;
+        if (row == null) return null;
+        final map = (row['data'] is Map)
+            ? Map<String, dynamic>.from(row['data'] as Map)
+            : <String, dynamic>{};
+        void put(String k, dynamic v) {
+          if (v != null) map[k] = v;
+        }
 
-    put('title', title);
-    put('caption', caption);
-    put('locationName', locationName);
-    put('latitude', latitude);
-    put('longitude', longitude);
-    put('musicTitle', musicTitle);
-    put('musicArtist', musicArtist);
-    put('bookAuthor', bookAuthor);
-    if (rating != null) map['rating'] = rating == 0 ? null : rating;
-    put('imageUrl', imageUrl);
-    if (isPinned != null) map['isPinned'] = isPinned;
-    if (isAdult != null) map['isAdult'] = isAdult;
-    if (isSecret != null) map['isSecret'] = isSecret;
-    if (customDate != null) {
-      map['createdAt'] = PairTime.write(customDate);
-      // Дату переписали — пояс переезжает вместе с ней, иначе правка старой
-      // записи оставит время без пояса и оно уедет у обоих.
-      map['tz'] = PairTime.zoneNow();
-    }
-    map['editedAt'] = PairTime.write(DateTime.now());
+        put('title', title);
+        put('caption', caption);
+        put('locationName', locationName);
+        put('latitude', latitude);
+        put('longitude', longitude);
+        if (replacePlace) {
+          map['latitude'] = latitude;
+          map['longitude'] = longitude;
+        }
+        put('musicTitle', musicTitle);
+        put('musicArtist', musicArtist);
+        put('bookAuthor', bookAuthor);
+        if (rating != null) map['rating'] = rating == 0 ? null : rating;
+        put('imageUrl', imageUrl);
+        if (isPinned != null) map['isPinned'] = isPinned;
+        if (isAdult != null) map['isAdult'] = isAdult;
+        if (isSecret != null) map['isSecret'] = isSecret;
+        if (customDate != null) {
+          map['createdAt'] = PairTime.write(customDate);
+          // Дату переписали — пояс переезжает вместе с ней, иначе правка старой
+          // записи оставит время без пояса и оно уедет у обоих.
+          map['tz'] = PairTime.zoneNow();
+        }
+        map['editedAt'] = PairTime.write(DateTime.now());
 
-    // Синхронизируем индексные колонки кэш-ряда (для scope/сортировки/fromPb).
-    if (imageUrls != null) {
-      map['imageUrls'] = imageUrls;
-      if (imageUrls.isNotEmpty) map['imageUrl'] = imageUrls.first;
-    }
-    row['data'] = map;
-    if (isPinned != null) row['is_pinned'] = isPinned;
-    if (customDate != null) {
-      row['created_at'] = PairTime.write(customDate);
-      row['tz'] = map['tz'];
-    }
-    row['edited_at'] = map['editedAt'];
+        // Синхронизируем индексные колонки кэш-ряда (для scope/сортировки/fromPb).
+        if (imageUrls != null) {
+          map['imageUrls'] = imageUrls;
+          map['imageUrl'] = imageUrls.firstOrNull;
+          if (imageUrls.isEmpty && map['type'] == MemoryType.photo.name) {
+            final type = (map['videoUrl'] as String? ?? '').isEmpty
+                ? MemoryType.text
+                : MemoryType.video;
+            map['type'] = row['type'] = type.name;
+          }
+        }
+        row['data'] = map;
+        if (isPinned != null) row['is_pinned'] = isPinned;
+        if (customDate != null) {
+          row['created_at'] = PairTime.write(customDate);
+          row['tz'] = map['tz'];
+        }
+        row['edited_at'] = map['editedAt'];
 
-    await _cache.upsertRaw('memories', memoryId, row);
-    await _outbox.enqueue('memoryUpsert', {
-      'groupId': groupId,
-      'id': memoryId,
-      'data': map,
-    });
+        return row;
+      },
+    );
   }
 
   Future<void> togglePin({
@@ -326,29 +346,26 @@ class MemoryRepository {
   }) async {
     final uid = _uid;
     if (uid == null || uid.isEmpty) return;
-    final cached = await _cache.getRecord('memories', memoryId);
-    if (cached == null) return;
-    final row = Map<String, dynamic>.from(cached.data);
-    final map = (row['data'] is Map)
-        ? Map<String, dynamic>.from(row['data'] as Map)
-        : <String, dynamic>{};
-    final saved = (map['savedBy'] is List)
-        ? List<String>.from((map['savedBy'] as List).map((e) => e.toString()))
-        : <String>[];
-    final willSave = !saved.contains(uid);
-    if (willSave) {
-      saved.add(uid);
-    } else {
-      saved.remove(uid);
-    }
-    map['savedBy'] = saved;
-    row['data'] = map;
-    await _cache.upsertRaw('memories', memoryId, row);
-    await _outbox.enqueue('memorySetSaved', {
-      'memoryId': memoryId,
-      'uid': uid,
-      'saved': willSave,
-    });
+    await _edits.patch(
+      id: memoryId,
+      groupId: groupId,
+      type: 'memorySetSaved',
+      edit: (map) {
+        final saved = (map['savedBy'] is List)
+            ? List<String>.from(
+                (map['savedBy'] as List).map((e) => e.toString()),
+              )
+            : <String>[];
+        final willSave = !saved.contains(uid);
+        if (willSave) {
+          saved.add(uid);
+        } else {
+          saved.remove(uid);
+        }
+        map['savedBy'] = saved;
+        return {'uid': uid, 'saved': willSave};
+      },
+    );
   }
 
   /// Ставит или снимает реакцию: тот же значок снимает, другой — заменяет.
@@ -363,21 +380,20 @@ class MemoryRepository {
   }) async {
     final uid = _uid;
     if (uid == null || uid.isEmpty) return;
-    final cached = await _cache.getRecord('memories', memoryId);
-    if (cached == null) return;
-    final row = Map<String, dynamic>.from(cached.data);
-    final map = (row['data'] is Map)
-        ? Map<String, dynamic>.from(row['data'] as Map)
-        : <String, dynamic>{};
-    final next = withReaction(parseReactions(map['reactions']), uid, reaction);
-    map['reactions'] = next;
-    row['data'] = map;
-    await _cache.upsertRaw('memories', memoryId, row);
-    await _outbox.enqueue('memorySetReaction', {
-      'memoryId': memoryId,
-      'uid': uid,
-      'reaction': next[uid] ?? '',
-    });
+    await _edits.patch(
+      id: memoryId,
+      groupId: groupId,
+      type: 'memorySetReaction',
+      edit: (map) {
+        final next = withReaction(
+          parseReactions(map['reactions']),
+          uid,
+          reaction,
+        );
+        map['reactions'] = next;
+        return {'uid': uid, 'reaction': next[uid] ?? ''};
+      },
+    );
   }
 
   /// Ставит или переставляет наклейку: сразу на экране, потом на сервере.
@@ -389,19 +405,14 @@ class MemoryRepository {
     required String memoryId,
     required MemorySticker sticker,
   }) async {
-    final cached = await _cache.getRecord('memories', memoryId);
-    if (cached == null) return;
-    final row = Map<String, dynamic>.from(cached.data);
-    final map = (row['data'] is Map)
-        ? Map<String, dynamic>.from(row['data'] as Map)
-        : <String, dynamic>{};
-    row['data'] = withSticker(map, sticker);
-    await _cache.upsertRaw('memories', memoryId, row);
-    await _outbox.enqueue('memorySticker', {
-      'memoryId': memoryId,
-      'sid': sticker.id,
-      'put': sticker.toJson(),
-    });
+    await _edits.patch(
+      id: memoryId,
+      type: 'memorySticker',
+      edit: (map) {
+        map.addAll(withSticker(map, sticker));
+        return {'sid': sticker.id, 'put': sticker.toJson()};
+      },
+    );
   }
 
   /// Убирает наклейку: свою — тот, кто наклеил, любую — автор записи.
@@ -409,19 +420,14 @@ class MemoryRepository {
     required String memoryId,
     required String stickerId,
   }) async {
-    final cached = await _cache.getRecord('memories', memoryId);
-    if (cached == null) return;
-    final row = Map<String, dynamic>.from(cached.data);
-    final map = (row['data'] is Map)
-        ? Map<String, dynamic>.from(row['data'] as Map)
-        : <String, dynamic>{};
-    row['data'] = withoutSticker(map, stickerId);
-    await _cache.upsertRaw('memories', memoryId, row);
-    await _outbox.enqueue('memorySticker', {
-      'memoryId': memoryId,
-      'sid': stickerId,
-      'del': true,
-    });
+    await _edits.patch(
+      id: memoryId,
+      type: 'memorySticker',
+      edit: (map) {
+        map.addAll(withoutSticker(map, stickerId));
+        return {'sid': stickerId, 'del': true};
+      },
+    );
   }
 
   /// Удаляет воспоминание: оптимистично из кэша + удаление (с чисткой PB-медиа)
@@ -434,21 +440,18 @@ class MemoryRepository {
     String? musicUrl,
     String? musicCoverUrl,
   }) async {
-    await _cache.deleteRecord('memories', memoryId);
-    final refs = [
-      imageUrl,
-      videoUrl,
-      musicUrl,
-      musicCoverUrl,
-    ].whereType<String>().toList();
-    await _outbox.enqueue('memoryDelete', {
-      'groupId': groupId,
-      'id': memoryId,
-      'mediaRefs': refs,
-    });
+    await _edits.remove(
+      id: memoryId,
+      groupId: groupId,
+      media: [
+        imageUrl,
+        videoUrl,
+        musicUrl,
+        musicCoverUrl,
+      ].whereType<String>().toList(),
+    );
   }
 
-  // ── Комментарии ──────────────────────────────────────────────────────────
   /// Живые комментарии воспоминания (старые сверху). Из локального кэша.
   /// [groupId] нужен для realtime-канала пары (Centrifugo).
   Stream<List<MemoryComment>> watchComments(String groupId, String memoryId) =>
@@ -474,36 +477,23 @@ class MemoryRepository {
     final id = newPbId();
     final createdAt = PairTime.write(DateTime.now());
     final zone = PairTime.zoneNow();
-    // 1) оптимистично сам комментарий
-    await _cache.upsertRaw('memory_comments', id, {
-      'id': id,
-      'group_id': groupId,
-      'memory_id': memoryId,
-      'deleted': false,
-      'author_uid': uid,
-      'author_name': name,
-      'author_avatar': avatar,
-      'text': text,
-      'created_at': createdAt,
-      'tz': zone,
-    });
-    // 2) оптимистично бейдж commentsCount в кэш-ряду воспоминания
-    final memRec = await _cache.getRecord('memories', memoryId);
-    if (memRec != null) {
-      final row = Map<String, dynamic>.from(memRec.data);
-      final m = (row['data'] is Map)
-          ? Map<String, dynamic>.from(row['data'] as Map)
-          : <String, dynamic>{};
-      m['commentsCount'] = ((m['commentsCount'] as num?)?.toInt() ?? 0) + 1;
-      row['data'] = m;
-      await _cache.upsertRaw('memories', memoryId, row);
-    }
-    // 3) в очередь
-    await _outbox.enqueue('commentUpsert', {
-      'groupId': groupId,
-      'memoryId': memoryId,
-      'id': id,
-      'data': {
+    await _edits.comment(
+      id: id,
+      memoryId: memoryId,
+      groupId: groupId,
+      row: {
+        'id': id,
+        'group_id': groupId,
+        'memory_id': memoryId,
+        'deleted': false,
+        'author_uid': uid,
+        'author_name': name,
+        'author_avatar': avatar,
+        'text': text,
+        'created_at': createdAt,
+        'tz': zone,
+      },
+      data: {
         'authorUid': uid,
         'authorName': name,
         'authorAvatar': avatar,
@@ -511,12 +501,7 @@ class MemoryRepository {
         'createdAt': createdAt,
         'tz': zone,
       },
-    });
-    await _outbox.enqueue('memoryBumpComments', {
-      'groupId': groupId,
-      'memoryId': memoryId,
-      'by': 1,
-    });
+    );
   }
 
   Future<void> deleteComment(String commentId) async {

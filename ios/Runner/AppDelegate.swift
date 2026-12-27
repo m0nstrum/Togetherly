@@ -60,12 +60,83 @@ import WidgetKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     setupWidgetMediaChannel(engineBridge.pluginRegistry)
+    setupLivePhotoChannel(engineBridge.pluginRegistry)
     setupGalleryChannel(engineBridge.pluginRegistry)
     setupSoundClipChannel(engineBridge.pluginRegistry)
     setupApnsChannel(engineBridge.pluginRegistry)
     setupLocationAlwaysChannel(engineBridge.pluginRegistry)
     setupReelsInviteChannel(engineBridge.pluginRegistry)
     setupScreenAwakeChannel(engineBridge.pluginRegistry)
+  }
+
+  // MARK: - Live photo for the pair widget
+
+  private func setupLivePhotoChannel(_ registry: FlutterPluginRegistry) {
+    guard let messenger = registry
+      .registrar(forPlugin: "TogetherlyLivePhoto")?.messenger()
+    else { return }
+    let queue = DispatchQueue(label: "tethered.live-photo", qos: .userInitiated)
+    let channel = FlutterMethodChannel(name: "tethered/live_photo", binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "frames" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let path = call.arguments as? String, path.hasPrefix("/") else {
+        result(FlutterError(code: "unreadable", message: nil, details: nil))
+        return
+      }
+      queue.async {
+        let reply = Self.livePhotoFrames(URL(fileURLWithPath: path))
+        DispatchQueue.main.async {
+          if let reply = reply {
+            result(reply)
+          } else {
+            result(FlutterError(code: "unreadable", message: nil, details: nil))
+          }
+        }
+      }
+    }
+  }
+
+  /// Picked files stay local. Extract at most three seconds of silent square
+  /// thumbnails on a worker queue, dropping all source metadata.
+  private static func livePhotoFrames(_ url: URL) -> [String: Any]? {
+    guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+      values.isRegularFile == true, let size = values.fileSize, size > 0,
+      size <= 25 * 1024 * 1024 else { return nil }
+    let asset = AVURLAsset(url: url)
+    let seconds = asset.duration.seconds
+    guard seconds.isFinite, seconds > 0 else { return nil }
+    let ms = max(1, Int(min(seconds, 3.0) * 1000))
+    let count = min(18, max(2, (ms + 159) / 160))
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 768, height: 768)
+    generator.requestedTimeToleranceBefore = CMTime(value: 40, timescale: 1000)
+    generator.requestedTimeToleranceAfter = CMTime(value: 40, timescale: 1000)
+    var frames: [FlutterStandardTypedData] = []
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
+    for i in 0..<count {
+      let bytes: Data? = autoreleasepool {
+        let at = CMTime(value: Int64(i * ms / count), timescale: 1000)
+        guard let frame = try? generator.copyCGImage(at: at, actualTime: nil) else { return nil }
+        let side = min(frame.width, frame.height)
+        let crop = CGRect(
+          x: (frame.width - side) / 2, y: (frame.height - side) / 2,
+          width: side, height: side)
+        guard let square = frame.cropping(to: crop) else { return nil }
+        return renderer.jpegData(withCompressionQuality: 0.9) { _ in
+          UIImage(cgImage: square).draw(in: CGRect(x: 0, y: 0, width: 256, height: 256))
+        }
+      }
+      guard let data = bytes else { return nil }
+      frames.append(FlutterStandardTypedData(bytes: data))
+    }
+    return ["frames": frames, "stepMs": max(90, ms / count)]
   }
 
   // MARK: - Экран не гаснет, пока идёт видео

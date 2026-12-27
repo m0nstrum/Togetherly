@@ -159,29 +159,25 @@ void main() {
   });
 
   group('сторожа по исходникам', () {
-    String bodyOf(String src, String signature, {int length = 1800}) {
-      final start = src.indexOf(signature);
-      expect(
-        start,
-        greaterThan(0),
-        reason: '$signature не найден — поправьте сторожа',
-      );
-      return src.substring(start, (start + length).clamp(0, src.length));
-    }
-
     test('экран подключения раздаёт только подтверждённый код', () {
       final src = File(
         'lib/screens/connect_partner_screen.dart',
       ).readAsStringSync();
       for (final sig in const [
-        'void _handleCopy()',
+        'Future<void> _handleCopy()',
         'Future<void> _handleShare()',
         'Widget _heroCode(',
         'Widget _actionsRow(',
         'void _showQRDialog()',
       ]) {
-        final end = src.indexOf('\n  }\n', src.indexOf(sig));
-        final body = src.substring(src.indexOf(sig), end);
+        final start = src.indexOf(sig);
+        expect(
+          start,
+          greaterThanOrEqualTo(0),
+          reason: 'Не нашли $sig в экране связи',
+        );
+        final end = src.indexOf('\n  }\n', start);
+        final body = src.substring(start, end);
         expect(
           body.contains('pair.inviteCode'),
           isFalse,
@@ -216,38 +212,7 @@ void main() {
       },
     );
 
-    test('сверка кода гостем не считается ответом сервера', () {
-      final src = File('lib/services/pb_data_service.dart').readAsStringSync();
-      final body = bodyOf(src, 'Future<bool?> inviteCodeIsMine(');
-      final guard = body.indexOf('authStore.isValid');
-      final query = body.indexOf("collection('invite_codes')");
-      expect(
-        guard,
-        greaterThan(0),
-        reason:
-            'без живого токена сервер отдаёт гостю пустой список, и '
-            '404 читался как «кода нет»',
-      );
-      expect(guard, lessThan(query));
-    });
-
-    test('сервер записывает в журнал каждый выданный и подтверждённый код', () {
-      final src = File('lib/services/pb_data_service.dart').readAsStringSync();
-      expect(
-        bodyOf(
-          src,
-          'Future<String> generateInviteCode(',
-          length: 2600,
-        ).contains('ConfirmedInviteCodes.confirm('),
-        isTrue,
-      );
-      expect(
-        bodyOf(
-          src,
-          'Future<bool?> inviteCodeIsMine(',
-        ).contains('ConfirmedInviteCodes.confirm('),
-        isTrue,
-      );
-    });
+    // Отказ гостю и журнал подтверждения проверяет test/services/invite_registry_test.dart
+    // на реальном клиенте с тестовым HTTP-транспортом.
   });
 }

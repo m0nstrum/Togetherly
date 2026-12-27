@@ -36,6 +36,7 @@ void main() {
   late List<Map<String, dynamic>> records;
   late bool failed, allowed;
   late int generated, writes;
+  final queries = <Map<String, String>>[];
   final movie = ForkMovieCard.fromResult(
     const MovieResult(id: 10, title: 'Matrix', year: '1999', kind: 'movie'),
   );
@@ -46,13 +47,24 @@ void main() {
     failed = false;
     allowed = true;
     generated = writes = 0;
+    queries.clear();
     final inner = MockClient((request) async {
       if (request.method == 'GET') {
+        queries.add(request.url.queryParameters);
         final sorted = List<Map<String, dynamic>>.of(records)
           ..sort(
             (a, b) =>
                 (b['updated'] as String).compareTo(a['updated'] as String),
           );
+        final filter = queries.last['filter'] ?? '';
+        if (filter.contains('author_uid')) {
+          sorted.removeWhere(
+            (r) => !filter.contains(r['author_uid'] as String),
+          );
+        }
+        if (filter.contains('movie_tag')) {
+          sorted.removeWhere((r) => !filter.contains(r['movie_tag'] as String));
+        }
         return http.Response(
           jsonEncode({
             'page': 1,
@@ -73,8 +85,9 @@ void main() {
           (r) =>
               r['author_uid'] == body['author_uid'] &&
               r['movie_tag'] == body['movie_tag'],
-        ))
+        )) {
           return http.Response('{}', 400);
+        }
         final record = {
           ...body,
           'collectionName': ForkMovieChoices.collection,
@@ -112,6 +125,23 @@ void main() {
       canWrite: (_) => allowed,
     );
   });
+
+  test(
+    'two devices share a local deck seed without writing a record',
+    () async {
+      final seed = await a.deckSeed(group);
+      expect(seed, isNotNull);
+      expect(await b.deckSeed(group), seed);
+      expect(await a.deckSeed('other-group'), isNull);
+      allowed = false;
+      expect(await a.deckSeed(group), isNull);
+      allowed = true;
+      keys.current = null;
+      expect(await b.deckSeed(group), isNull);
+      expect(records, isEmpty);
+      expect(writes, 0);
+    },
+  );
 
   test(
     'proposal, independent votes and undo use ciphertext and create matches only for two yes votes',
@@ -265,4 +295,26 @@ void main() {
     final pending = (records.single['state'] as String).length;
     expect([yes, no, pending], everyElement(yes));
   });
+
+  test(
+    'vote reads only one encrypted choice, proposals keep their marker after voting',
+    () async {
+      await a.propose(group, movie);
+      await a.vote(group, movie, false);
+      await b.vote(group, movie, true);
+      expect(queries, hasLength(3));
+      for (final request in queries) {
+        expect(request['perPage'], '1');
+        expect(request['skipTotal'], 'true');
+        final filter = request['filter']!;
+        expect(filter, contains('movie_tag'));
+        expect(filter, contains('author_uid'));
+        expect(filter, isNot(contains(movie.key)));
+        expect(filter, isNot(contains(movie.title)));
+      }
+      final rows = (await a.list(group)).whereType<ForkMovieChoice>();
+      expect(rows.singleWhere((r) => r.author == alice).proposed, isTrue);
+      expect(rows.singleWhere((r) => r.author == bob).proposed, isFalse);
+    },
+  );
 }

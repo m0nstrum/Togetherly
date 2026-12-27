@@ -88,7 +88,16 @@ class _ForkAppLockGateState extends State<ForkAppLockGate>
           excluding: lock.blocked,
           child: Offstage(offstage: lock.blocked, child: widget.child),
         ),
-        if (lock.blocked)
+        // A transient privacy cover is not a request for authentication.
+        // Never paint a private route before the preference has loaded.
+        if (lock.covered && lock.blocked)
+          ColoredBox(color: Theme.of(context).colorScheme.surface)
+        else if (!lock.ready && lock.problem == null)
+          ColoredBox(
+            color: Theme.of(context).colorScheme.surface,
+            child: const Center(child: CircularProgressIndicator()),
+          )
+        else if (lock.blocked)
           Material(
             color: Theme.of(context).colorScheme.surface,
             child: SafeArea(
@@ -113,13 +122,17 @@ class _ForkAppLockGateState extends State<ForkAppLockGate>
                         ),
                       ],
                       const SizedBox(height: 24),
-                      if (lock.busy || (!lock.ready && lock.problem == null))
+                      if (lock.busy)
                         const CircularProgressIndicator()
                       else
                         FilledButton.icon(
                           onPressed: () =>
                               lock.ready ? lock.unlock(_reason) : lock.load(),
-                          icon: const Icon(Icons.fingerprint_rounded),
+                          icon: Icon(
+                            lock.ready
+                                ? Icons.lock_open_rounded
+                                : Icons.refresh_rounded,
+                          ),
                           label: Text(
                             lock.ready
                                 ? ruEn('Разблокировать', 'Unlock')
@@ -163,11 +176,12 @@ class _ForkAppLockSettingsState extends State<ForkAppLockSettings> {
     final picked = await showModalBottomSheet<Duration>(
       context: context,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             for (final choice in ForkAppLock.graceChoices)
               ListTile(
+                selected: choice == lock.grace,
                 title: Text(graceLabel(choice)),
                 trailing: choice == lock.grace
                     ? const Icon(Icons.check_rounded)
@@ -178,7 +192,7 @@ class _ForkAppLockSettingsState extends State<ForkAppLockSettings> {
         ),
       ),
     );
-    if (picked != null) await lock.setGrace(picked, _reason);
+    if (mounted && picked != null) await lock.setGrace(picked, _reason);
   }
 
   @override
@@ -191,27 +205,33 @@ class _ForkAppLockSettingsState extends State<ForkAppLockSettings> {
       builder: (context, _) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SettingsRow(
-            icon: Icons.lock_rounded,
-            title: ruEn('Замок приложения', 'App lock'),
-            subtitle: ruEn(
-              'Отпечаток или PIN телефона при входе и после фона. Превью в «Недавних» скрыто.',
-              'Fingerprint or device PIN on launch and after backgrounding. Recents preview is hidden.',
-            ),
-            trailing: Switch(
-              value: lock.enabled,
-              onChanged: lock.ready && !lock.busy
-                  ? (value) => lock.setEnabled(value, _reason)
+          MergeSemantics(
+            child: SettingsRow(
+              icon: Icons.lock_rounded,
+              title: ruEn('Замок приложения', 'App lock'),
+              subtitle: ruEn(
+                'Отпечаток или PIN телефона при открытии приложения. Содержимое скрыто в «Недавних».',
+                'Use your fingerprint or device PIN to open the app. Hide the preview in Recents.',
+              ),
+              trailing: Switch(
+                value: lock.enabled,
+                onChanged: lock.ready && !lock.busy
+                    ? (value) => lock.setEnabled(value, _reason)
+                    : null,
+              ),
+              onTap: lock.ready && !lock.busy
+                  ? () => lock.setEnabled(!lock.enabled, _reason)
                   : null,
             ),
-            onTap: lock.ready && !lock.busy
-                ? () => lock.setEnabled(!lock.enabled, _reason)
-                : null,
           ),
           if (lock.enabled)
             SettingsRow(
               icon: Icons.timer_outlined,
-              title: ruEn('Блокировать после фона', 'Lock after background'),
+              title: ruEn(
+                'Блокировать после сворачивания',
+                'Lock after leaving the app',
+              ),
+              trailing: const SettingsChevron(),
               subtitle: graceLabel(lock.grace),
               onTap: lock.ready && !lock.busy
                   ? () => _pickGrace(context)

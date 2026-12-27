@@ -16,21 +16,8 @@ void main() {
     'lib/screens/connect_partner_screen.dart',
   ).readAsStringSync();
 
-  test('удержание пилюли не удаляет связь сразу', () {
-    final longPress = RegExp(
-      r'onLongPress:\s*\(\)\s*\{(.*?)\n\s{24}\},',
-      dotAll: true,
-    );
-    final matches = longPress.allMatches(source);
-    expect(matches, isNotEmpty, reason: 'обработчик удержания на месте');
-    for (final m in matches) {
-      expect(
-        m.group(1),
-        isNot(contains('_confirmDeleteConnection')),
-        reason: 'удержание открывает список действий, а не удаление',
-      );
-    }
-  });
+  // Сам жест, отмену и смену пары под открытым подтверждением проверяет
+  // connection_hub_test.dart на настоящем экране.
 
   test('подтверждение называет партнёра по имени', () {
     expect(

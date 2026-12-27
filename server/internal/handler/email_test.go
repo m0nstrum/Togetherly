@@ -1,6 +1,7 @@
 package handler_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -63,7 +64,8 @@ func TestEmailCase(t *testing.T) {
 // после смены — новый токен.
 func TestEmailChange(t *testing.T) {
 	app := testutil.NewApp(t)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
 	now := time.Now()
 	clock := func() time.Time { return now }
 	app.OnServe().BindFunc(func(e *core.ServeEvent) error {
@@ -109,6 +111,9 @@ func TestEmailChange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "new@example.org", u.Email())
 	assert.True(t, u.Verified())
+	assert.Contains(t, logs.String(), "email-change")
+	assert.NotContains(t, logs.String(), "@example.org")
+	assert.NotContains(t, logs.String(), res.Token)
 	code, body = post("confirm", `{"email":"new@example.org","code":"`+pin+`"}`)
 	assert.NotEqual(t, http.StatusOK, code, "код одноразовый")
 

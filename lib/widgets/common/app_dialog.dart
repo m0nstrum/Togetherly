@@ -40,8 +40,8 @@ abstract final class AppDialog {
     final result = await showAppSheet<bool>(
       context,
       builder: (ctx) => SheetScaffold(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -51,7 +51,26 @@ abstract final class AppDialog {
                 const SizedBox(height: 14),
               ],
               if (title != null) ...[
-                Text(title, style: _titleStyle(cs)),
+                if (destructive)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: AppFonts.onest(
+                            size: 19,
+                            weight: 750,
+                            color: cs.onSurface,
+                            height: 1.18,
+                          ),
+                        ),
+                      ),
+                      CloseButton(onPressed: () => Navigator.pop(ctx, false)),
+                    ],
+                  )
+                else
+                  Text(title, style: _titleStyle(cs)),
                 const SizedBox(height: 8),
               ],
               Text(
@@ -64,25 +83,18 @@ abstract final class AppDialog {
                 ),
               ),
               const SizedBox(height: 22),
-              Row(
-                children: [
-                  Expanded(
-                    child: _flatButton(
-                      cs,
-                      label: cancelLabel ?? s.cancel,
-                      onPressed: () => Navigator.pop(ctx, false),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _filledButton(
-                      label: confirmLabel ?? s.confirm,
-                      background: confirmBg,
-                      foreground: confirmFg,
-                      onPressed: () => Navigator.pop(ctx, true),
-                    ),
-                  ),
-                ],
+              _actions(
+                cancel: _flatButton(
+                  cs,
+                  label: cancelLabel ?? s.cancel,
+                  onPressed: () => Navigator.pop(ctx, false),
+                ),
+                confirm: _filledButton(
+                  label: confirmLabel ?? s.confirm,
+                  background: confirmBg,
+                  foreground: confirmFg,
+                  onPressed: () => Navigator.pop(ctx, true),
+                ),
               ),
             ],
           ),
@@ -106,8 +118,8 @@ abstract final class AppDialog {
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
         return SheetScaffold(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -149,12 +161,14 @@ abstract final class AppDialog {
   ///
   /// Возвращает введённую строку или null, если отменили. Пустую строку не
   /// отдаёт — кнопка подтверждения на ней просто не срабатывает.
+  /// При заданном [resetLabel] отдельная кнопка сброса возвращает пустую строку.
   static Future<String?> prompt(
     BuildContext context, {
     required String title,
     String? label,
     String? hint,
     String initial = '',
+    String? resetLabel,
     String? confirmLabel,
     String? cancelLabel,
     int maxLength = 60,
@@ -164,99 +178,131 @@ abstract final class AppDialog {
     final s = LocaleService.current;
     return showAppSheet<String>(
       context,
-      builder: (ctx) {
-        final cs = Theme.of(ctx).colorScheme;
-        final controller = TextEditingController(text: initial)
-          ..selection = TextSelection(
-            baseOffset: 0,
-            extentOffset: initial.length,
-          );
+      builder: (ctx) => _PromptDraft(
+        initial: initial,
+        builder: (ctx, controller) {
+          final cs = Theme.of(ctx).colorScheme;
+          void submit() {
+            final value = controller.text.trim();
+            if (value.isEmpty) return;
+            Navigator.pop(ctx, value);
+          }
 
-        void submit() {
-          final value = controller.text.trim();
-          if (value.isEmpty) return;
-          Navigator.pop(ctx, value);
-        }
-
-        return SheetScaffold(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: _titleStyle(cs)),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: controller,
-                  autofocus: true,
-                  maxLength: maxLength,
-                  maxLines: maxLines,
-                  minLines: 1,
-                  textCapitalization: capitalization,
-                  textInputAction: maxLines > 1
-                      ? TextInputAction.newline
-                      : TextInputAction.done,
-                  onSubmitted: (_) => submit(),
-                  style: TextStyle(
-                    fontFamily: 'Onest',
-                    fontSize: 16,
-                    color: cs.onSurface,
-                  ),
-                  decoration: InputDecoration(
-                    labelText: label,
-                    hintText: hint,
-                    counterText: '',
-                    filled: true,
-                    fillColor: cs.surfaceContainerHighest,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(18),
-                      borderSide: BorderSide.none,
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(18),
-                      borderSide: BorderSide.none,
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(18),
-                      borderSide: BorderSide(color: cs.primary, width: 2),
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 16,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 18),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _flatButton(
-                        cs,
-                        label: cancelLabel ?? s.cancel,
-                        onPressed: () => Navigator.pop(ctx),
+          return SheetScaffold(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: _titleStyle(cs)),
+                  const SizedBox(height: 14),
+                  if (label != null && label.isNotEmpty) ...[
+                    ExcludeSemantics(
+                      child: Text(
+                        label,
+                        style: AppFonts.onest(
+                          size: 15,
+                          height: 1.35,
+                          color: cs.onSurfaceVariant,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _filledButton(
-                        label: confirmLabel ?? s.done,
-                        background: cs.primary,
-                        foreground: cs.onPrimary,
-                        onPressed: submit,
-                      ),
-                    ),
+                    const SizedBox(height: 10),
                   ],
-                ),
-              ],
+                  Semantics(
+                    label: label,
+                    child: TextField(
+                      controller: controller,
+                      autofocus: true,
+                      maxLength: maxLength,
+                      maxLines: maxLines,
+                      minLines: 1,
+                      textCapitalization: capitalization,
+                      textInputAction: maxLines > 1
+                          ? TextInputAction.newline
+                          : TextInputAction.done,
+                      onSubmitted: (_) => submit(),
+                      style: TextStyle(
+                        fontFamily: 'Onest',
+                        fontSize: 16,
+                        color: cs.onSurface,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: hint,
+                        counterText: '',
+                        filled: true,
+                        fillColor: cs.surfaceContainerHighest,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: BorderSide.none,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(18),
+                          borderSide: BorderSide(color: cs.primary, width: 2),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 16,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (resetLabel != null && initial.isNotEmpty)
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, ''),
+                      child: Text(resetLabel),
+                    ),
+                  const SizedBox(height: 18),
+                  _actions(
+                    cancel: _flatButton(
+                      cs,
+                      label: cancelLabel ?? s.cancel,
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                    confirm: _filledButton(
+                      label: confirmLabel ?? s.done,
+                      background: cs.primary,
+                      foreground: cs.onPrimary,
+                      onPressed: submit,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
   // ── общие кусочки оформления ─────────────────────────────────────────────
+
+  // С крупным шрифтом не делим доступную ширину надвое. Действия
+  // остаются в том же порядке и прокручиваются вместе с пояснением.
+  static Widget _actions({required Widget cancel, required Widget confirm}) {
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth < 20 * MediaQuery.textScalerOf(context).scale(15)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [cancel, const SizedBox(height: 8), confirm],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: cancel),
+            const SizedBox(width: 10),
+            Expanded(child: confirm),
+          ],
+        );
+      },
+    );
+  }
 
   static TextStyle _titleStyle(ColorScheme cs) => AppFonts.unbounded(
     size: 21,
@@ -289,6 +335,7 @@ abstract final class AppDialog {
     ),
     child: Text(
       label,
+      textAlign: TextAlign.center,
       style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
     ),
   );
@@ -308,9 +355,39 @@ abstract final class AppDialog {
     ),
     child: Text(
       label,
+      textAlign: TextAlign.center,
       style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
     ),
   );
+}
+
+/// Набранный текст и выделение живут до закрытия листа. Появление
+/// клавиатуры или смена ориентации может пересобрать builder маршрута.
+class _PromptDraft extends StatefulWidget {
+  const _PromptDraft({required this.initial, required this.builder});
+
+  final String initial;
+  final Widget Function(BuildContext, TextEditingController) builder;
+
+  @override
+  State<_PromptDraft> createState() => _PromptDraftState();
+}
+
+class _PromptDraftState extends State<_PromptDraft> {
+  late final _controller = TextEditingController(text: widget.initial)
+    ..selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: widget.initial.length,
+    );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _controller);
 }
 
 /// Снэкбары в едином стиле (форма/поведение — из `snackBarTheme`).

@@ -4,9 +4,7 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/services.dart';
 
 import 'system_route_link.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import '../fork/identity.dart';
-import '../fork/config/endpoints.dart';
+import '../utils/invitation.dart';
 import '../fork/e2e/fork_e2e.dart';
 
 /// Сервис для обработки deep links
@@ -37,11 +35,6 @@ class DeepLinkService {
     _pendingInviteCode = null;
     return c;
   }
-
-  final _emailLinkController =
-      StreamController<Map<String, String>>.broadcast();
-  Stream<Map<String, String>> get emailLinkStream =>
-      _emailLinkController.stream;
 
   // Действия с виджетов рабочего стола: отметить настроение, сказать «скучаю»,
   // открыть листик. Виджет шлёт их ссылкой `loveapp://mood?id=…`, и на Android
@@ -114,86 +107,31 @@ class DeepLinkService {
       // Слушаем входящие ссылки (когда приложение уже запущено)
       _sub = _appLinks.uriLinkStream.listen(
         _handleUri,
-        onError: (err) => debugPrint('Deep link error: $err'),
+        onError: (err) => debugPrint('Deep link error: ${err.runtimeType}'),
       );
 
       debugPrint('DeepLinkService: initialized');
     } catch (e) {
-      debugPrint('DeepLinkService init failed: $e');
+      debugPrint('DeepLinkService init failed: ${e.runtimeType}');
     }
   }
 
   void _handleUri(Uri uri) {
-    debugPrint('Deep link received: $uri');
-
-    // Поддерживаемые форматы:
-    // loveapp://invite/ABC123
-    // https://togetherly-d4856.web.app/invite/ABC123   ← основной рабочий домен
-    // https://togetherly.app/invite/ABC123             ← будущий домен
-    // https://togetherly-d4856.web.app/?oobCode=...    ← email link
-
     if (isWidgetAction(uri)) {
       _pendingWidgetAction = uri;
       _widgetActionController.add(uri);
       return;
     }
 
-    // fork: схема приглашений форка (lib/fork/identity.dart)
-    if (uri.scheme == ForkIdentity.inviteScheme && uri.host == 'invite') {
-      // tethered://invite/ABC123
-      final code = uri.pathSegments.isNotEmpty ? uri.pathSegments.first : null;
-      if (code != null && code.length == 6) {
-        ForkE2E.rememberFragment(code, uri.fragment);
-        _pendingInviteCode = code.toUpperCase();
-        _inviteCodeController.add(code.toUpperCase());
-      }
-      return;
-    }
-
-    if (uri.scheme == 'https') {
-      // fork: свои хосты из конфига; Firebase-домена (и email-ссылок с него)
-      // у форка нет.
-      final isMainHost = Endpoints.current.ownHosts.contains(uri.host);
-      final isInvitePath =
-          uri.pathSegments.isNotEmpty && uri.pathSegments.first == 'invite';
-
-      if (isMainHost && isInvitePath) {
-        // https://<host>/invite/ABC123
-        final code = uri.pathSegments.length > 1 ? uri.pathSegments[1] : null;
-        if (code != null && code.length == 6) {
-          debugPrint('DeepLinkService: invite code from web link: $code');
-          ForkE2E.rememberFragment(code, uri.fragment);
-          _pendingInviteCode = code.toUpperCase();
-          _inviteCodeController.add(code.toUpperCase());
-        }
-        return;
-      }
-    }
-  }
-
-  // fork: вход по email-ссылке Firebase форку не нужен, вызов убран.
-  // ignore: unused_element
-  Future<void> _handleEmailLink(String emailLink) async {
-    try {
-      // Получаем сохраненный email из SharedPreferences
-      final prefs = await SharedPreferences.getInstance();
-      final email = prefs.getString('emailForSignIn');
-
-      if (email != null && email.isNotEmpty) {
-        debugPrint('Found saved email for sign-in: $email');
-        _emailLinkController.add({'email': email, 'link': emailLink});
-      } else {
-        debugPrint('No saved email found, will need to prompt user');
-        _emailLinkController.add({'email': '', 'link': emailLink});
-      }
-    } catch (e) {
-      debugPrint('Error handling email link: $e');
-    }
+    final invite = Invitation.fromUri(uri);
+    if (invite == null) return;
+    ForkE2E.rememberFragment(invite.code, invite.fragment);
+    _pendingInviteCode = invite.code;
+    _inviteCodeController.add(invite.code);
   }
 
   void dispose() {
     _sub?.cancel();
     _inviteCodeController.close();
-    _emailLinkController.close();
   }
 }

@@ -86,9 +86,11 @@ void main() {
       final p = WidgetCatalogPanels(prefs: () => prefs.future);
       final loading = p.load();
       p.open(WidgetPanels.pairWidget);
+      expect(p.isExpanded(WidgetPanels.sectionPair), isTrue);
       prefs.complete(await SharedPreferences.getInstance());
       await loading;
       expect(p.isExpanded(WidgetPanels.pairWidget), isTrue);
+      expect(p.isExpanded(WidgetPanels.sectionPair), isTrue);
       expect(
         p.isExpanded(WidgetPanels.photoDay),
         isFalse,
@@ -100,6 +102,9 @@ void main() {
       final again = WidgetCatalogPanels();
       await again.load();
       expect(again.isExpanded(WidgetPanels.pairWidget), isFalse);
+      expect(again.isExpanded(WidgetPanels.sectionPair), isFalse);
+      again.open(WidgetPanels.pairWidget);
+      expect(again.isExpanded(WidgetPanels.sectionPair), isTrue);
     },
   );
 

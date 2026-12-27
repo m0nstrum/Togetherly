@@ -75,7 +75,11 @@ class TogetherTrackCard extends StatelessWidget {
       child: CustomPaint(
         painter: _HalftonePainter(background: bg, dots: dots),
         child: Padding(
-          padding: EdgeInsets.all(size == TogetherCardSize.small ? 14 : 16),
+          // В превью 2×2 сторона 148 dp. С реальными шрифтами
+          // дорожке и подписям нужно 123 dp по вертикали.
+          padding: size == TogetherCardSize.small
+              ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
+              : const EdgeInsets.all(16),
           child: switch (size) {
             TogetherCardSize.small => _small(cs),
             TogetherCardSize.medium => _medium(cs),

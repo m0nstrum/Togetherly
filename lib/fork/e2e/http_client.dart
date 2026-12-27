@@ -57,15 +57,18 @@ class E2EHttpClient extends http.BaseClient {
         (_routes.containsKey(request.url.path) ||
             _giftRoutes.containsKey(request.url.path))) {
       final codec = await _codec();
-      if (codec == null) return _inner.send(request);
       final route = _routes[request.url.path];
+      if (codec == null) {
+        throw E2ENoKeyError(route == null ? 'gifts' : 'groups');
+      }
       return _inner.send(
         route != null
             ? route(request, codec)
             : await _encodeGift(request, codec, _giftRoutes[request.url.path]!),
       );
     }
-    if (_authPath.hasMatch(request.url.path)) {
+    if (_authPath.hasMatch(request.url.path) ||
+        request.url.path == '/api/auth/device/restore') {
       return _decodeAuth(request);
     }
     final m = _path.firstMatch(request.url.path);
@@ -76,10 +79,17 @@ class E2EHttpClient extends http.BaseClient {
       return _inner.send(request);
     }
     final codec = await _codec();
-    if (codec == null) return _inner.send(request);
+    final write = request.method == 'POST' || request.method == 'PATCH';
+    if (codec == null) {
+      // Sign-out can occur after the caller has prepared a private payload.
+      // Keep public reads and account creation available before sign-in.
+      if (write && !_registration(request, col, m.group(2))) {
+        throw E2ENoKeyError(col);
+      }
+      return _inner.send(request);
+    }
 
     var req = request;
-    final write = request.method == 'POST' || request.method == 'PATCH';
     if (write &&
         (request is pb.MultipartRequest || request is http.MultipartRequest)) {
       req = await _encodeMultipart(request, codec, col, m.group(2));
@@ -108,6 +118,21 @@ class E2EHttpClient extends http.BaseClient {
       persistentConnection: resp.persistentConnection,
       reasonPhrase: resp.reasonPhrase,
     );
+  }
+
+  static bool _registration(
+    http.BaseRequest request,
+    String collection,
+    String? recordId,
+  ) {
+    if (collection != 'users' ||
+        recordId != null ||
+        request.method != 'POST' ||
+        request is! http.Request) {
+      return false;
+    }
+    final body = _jsonBody(request);
+    return body != null && !RecordCodec.hasPlainContent('users', body);
   }
 
   Future<http.StreamedResponse> _decodeAuth(http.BaseRequest request) async {
@@ -406,10 +431,8 @@ class E2EHttpClient extends http.BaseClient {
     final key = enc == null || c == null
         ? null
         : codec.keys.currentKey(enc.group);
-    final sealFiles =
-        (col == 'media' &&
-            !plainMediaKinds.contains('${fields['kind'] ?? ''}')) ||
-        col == 'watch_videos';
+    // Включая кадры виджета. Обработка исходных роликов теперь локальная.
+    final sealFiles = col == 'media' || col == 'watch_videos';
     // Файл пары без ключа открытым не уходит.
     if (sealFiles && files.isNotEmpty && key == null) {
       throw E2ENoKeyError('media');
@@ -433,9 +456,8 @@ class E2EHttpClient extends http.BaseClient {
             filename: neutralFileName(f.field, f.filename),
           ),
       ];
-    } else if (col == 'media') {
-      // Файл не шифруется — и id менять незачем.
-      return request;
+    } else if (sealFiles && files.isNotEmpty) {
+      throw E2ENoKeyError('media');
     }
     final http.BaseRequest copy;
     if (request is pb.MultipartRequest) {

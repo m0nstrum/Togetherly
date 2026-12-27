@@ -7,10 +7,12 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:video_compress/video_compress.dart';
 
 import '../pb_data_service.dart';
+import '../pocketbase_service.dart';
 import '../pb_media_service.dart';
 import 'backoff.dart';
 import 'connectivity_service.dart';
 import 'local_store.dart';
+import 'memory_media_refs.dart';
 import '../../fork/outbox_attempt.dart'; // fork (PLAN 1.7)
 import '../centrifugo_service.dart'; // fork (PLAN 1.7)
 import '../../models/memory_reaction.dart';
@@ -42,6 +44,13 @@ Duration outboxOpTimeout(String type) => switch (type) {
   'chatVoice' => const Duration(minutes: 3),
   _ => const Duration(seconds: 20),
 };
+
+typedef StageOperation =
+    Future<void> Function(String type, Map<String, dynamic> payload);
+
+class _CancelledWrite implements Exception {
+  const _CancelledWrite();
+}
 
 class OutboxService {
   OutboxService._();
@@ -75,6 +84,10 @@ class OutboxService {
   bool _rerunRequested = false;
   int _retryAttempt = 0;
   Timer? _retryTimer;
+
+  /// Подключается MediaCache при старте. Ожидание файлов одной записи
+  /// не занимает сетевую полосу и не задерживает другие виды правок.
+  Future<void> Function()? resolveMemoryMedia;
 
   /// ТОЛЬКО для тестов: подменить применение операции, чтобы не ходить в сеть.
   @visibleForTesting
@@ -219,18 +232,43 @@ class OutboxService {
     _retryTimer?.cancel();
   }
 
-  /// Поставить операцию в очередь. Онлайн → сразу пробуем слить.
+  /// Очередь также читает приложение после возвращения из фона.
+  /// Поиск и слияние не должны разминуться у двух параллельных правок.
   Future<void> enqueue(String type, Map<String, dynamic> payload) async {
+    await commit((_, stage) async {
+      await stage(type, payload);
+      return true;
+    });
+  }
+
+  /// Изменение кэша и постановка операций видны либо вместе, либо никак.
+  /// Внутри [write] используются только данные этой транзакции, без сети.
+  /// Возврат false отменяет даже уже подготовленные записи.
+  Future<bool> commit(
+    Future<bool> Function(Transaction tx, StageOperation stage) write,
+  ) async {
     final db = await LocalStore.instance.database();
-    if (db == null) return;
-    // Коалесинг: склеиваем/заменяем совместимые операции, чтобы не копить дубли
-    // (повторные инкременты, многократные правки одного поля и т.п.).
-    final merged = await _coalesce(db, type, payload);
-    if (!merged) {
-      await _store.add(db, {'type': type, 'payload': payload, 'attempts': 0});
+    if (db == null) return false;
+    try {
+      await db.transaction((tx) async {
+        Future<void> stage(String type, Map<String, dynamic> payload) async {
+          if (!await _coalesce(tx, type, payload)) {
+            await _store.add(tx, {
+              'type': type,
+              'payload': payload,
+              'attempts': 0,
+            });
+          }
+        }
+
+        if (!await write(tx, stage)) throw const _CancelledWrite();
+      });
+    } on _CancelledWrite {
+      return false;
     }
     await _updatePending();
     if (ConnectivityService.instance.isOnline) unawaited(flush());
+    return true;
   }
 
   /// Слить очередь. Защищён от параллельного запуска.
@@ -345,74 +383,94 @@ class OutboxService {
       // Прошлый запуск этой операции ушёл в таймаут, но ещё работает. Второй
       // не стартуем, остаток полосы ждёт: по завершении хвост сам позовёт flush.
       if (_tails.containsKey(key)) return false;
-      // ПЕРЕЧИТЫВАЕМ операцию из БД непосредственно перед отправкой: пока полоса
-      // ждала своей очереди, enqueue мог коалесингом смёржить в неё новую правку —
-      // применение стейл-снапшота с начала flush тихо теряло бы смерженное
-      // (применили старое → удалили запись вместе с новым payload).
-      final value = await _store.record(key).get(db);
-      if (value == null) continue; // уже удалена (аннигиляция create+delete)
-      final parsed = _parseOp(value);
-      if (parsed == null) {
-        debugPrint('Outbox: повреждённая запись $key удалена из очереди');
-        await _store.record(key).delete(db);
-        continue;
+      // Чтение и резервирование одного ключа сериализованы с coalescing.
+      // Иначе правка между чтением и _inflightKeys.add теряется, когда
+      // сервер подтвердит старую версию. Сеть всегда вне транзакции.
+      final claim = await db.transaction((tx) async {
+        final value = await _store.record(key).get(tx);
+        if (value == null) return null;
+        final parsed = _parseOp(value);
+        if (parsed == null) {
+          await _store.record(key).delete(tx);
+          return null;
+        }
+        final pendingMedia =
+            parsed.type == 'memoryUpsert' &&
+            MemoryMediaRefs.local(parsed.payload['data']).isNotEmpty;
+        if (pendingMedia) {
+          if (parsed.attempts == 0) {
+            await _store.record(key).update(tx, {'attempts': 1});
+          }
+        } else {
+          _inflightKeys.add(key);
+        }
+        return (value: value, parsed: parsed, pendingMedia: pendingMedia);
+      });
+      if (claim == null) continue;
+      if (claim.pendingMedia) {
+        final resolve = resolveMemoryMedia;
+        if (resolve != null) unawaited(resolve());
+        return true;
       }
-      _inflightKeys.add(key); // коалесинг не должен мёржить в обрабатываемую
-      bool ok;
-      final attempt = ForkOutboxAttempt();
+      final value = claim.value;
+      final parsed = claim.parsed;
       try {
-        // Жёсткий потолок на операцию: ни один зависший сетевой вызов не должен
-        // заморозить полосу (был баг «Синхронизация…(N)» не уходила, пока flush
-        // вечно ждал повисший без таймаута запрос). По таймауту/исключению →
-        // как провал → ретрай; сама работа при этом продолжается — её
-        // дожидается хвост ([_trackTail]), повтор до его конца не стартует.
-        final apply = applyOverride ?? _apply;
-        // async-обёртка даёт Future<bool> и в рантайме: подменённый apply
-        // может вернуть Future<Never>, и onTimeout с bool на нём падал бы.
-        final run = attempt.run<bool>(
-          () async => apply(parsed.type, parsed.payload),
-        );
-        ok = await run.timeout(
-          (timeoutOverride ?? outboxOpTimeout)(parsed.type),
-          onTimeout: () {
-            attempt.transient();
-            _trackTail(db, key, run);
-            return false;
-          },
-        );
-      } catch (error) {
-        attempt.error(error);
-        ok = false;
+        bool ok;
+        final attempt = ForkOutboxAttempt();
+        try {
+          // Жёсткий потолок на операцию: ни один зависший сетевой вызов не должен
+          // заморозить полосу (был баг «Синхронизация…(N)» не уходила, пока flush
+          // вечно ждал повисший без таймаута запрос). По таймауту/исключению →
+          // как провал → ретрай; сама работа при этом продолжается — её
+          // дожидается хвост ([_trackTail]), повтор до его конца не стартует.
+          final apply = applyOverride ?? _apply;
+          // async-обёртка даёт Future<bool> и в рантайме: подменённый apply
+          // может вернуть Future<Never>, и onTimeout с bool на нём падал бы.
+          final run = attempt.run<bool>(
+            () async => apply(parsed.type, parsed.payload),
+          );
+          ok = await run.timeout(
+            (timeoutOverride ?? outboxOpTimeout)(parsed.type),
+            onTimeout: () {
+              attempt.transient();
+              _trackTail(db, key, run);
+              return false;
+            },
+          );
+        } catch (error) {
+          attempt.error(error);
+          ok = false;
+        }
+        if (ok) {
+          await _store.record(key).delete(db);
+          continue;
+        }
+        // fork: false без HTTP-кода не доказывает постоянный отказ.
+        final next = parsed.attempts + 1;
+        if (attempt.permanent && next >= _maxAttempts) {
+          await _poison.add(db, {
+            ...value,
+            'attempts': next,
+            'failedAt': clock().toIso8601String(),
+            // Код отказа решает, повторять ли операцию самим (см. _autoRetryPoison).
+            'status': attempt.status,
+          });
+          await _store.record(key).delete(db);
+          // Следующие правки этой записи идут тем же проходом и спрашивают
+          // [isPoisoned]: без отметки сейчас они сочли бы запись пропавшей.
+          if (parsed.rkey case final rkey?) _poisonKeys.add(rkey);
+          debugPrint(
+            'Outbox: операция «${parsed.type}» отравлена после $next попыток',
+          );
+          continue; // запись разблокирована — даём ход следующим её правкам
+        }
+        await _store.record(key).update(db, {'attempts': next});
+        // Не применяем позднюю правку раньше ранней: остаток полосы ждёт
+        // следующего flush.
+        return true;
       } finally {
         _inflightKeys.remove(key);
       }
-      if (ok) {
-        await _store.record(key).delete(db);
-        continue;
-      }
-      // fork: false без HTTP-кода не доказывает постоянный отказ.
-      final next = parsed.attempts + 1;
-      if (attempt.permanent && next >= _maxAttempts) {
-        await _poison.add(db, {
-          ...value,
-          'attempts': next,
-          'failedAt': clock().toIso8601String(),
-          // Код отказа решает, повторять ли операцию самим (см. _autoRetryPoison).
-          'status': attempt.status,
-        });
-        await _store.record(key).delete(db);
-        // Следующие правки этой записи идут тем же проходом и спрашивают
-        // [isPoisoned]: без отметки сейчас они сочли бы запись пропавшей.
-        if (parsed.rkey case final rkey?) _poisonKeys.add(rkey);
-        debugPrint(
-          'Outbox: операция «${parsed.type}» отравлена после $next попыток',
-        );
-        continue; // запись разблокирована — даём ход следующим её правкам
-      }
-      await _store.record(key).update(db, {'attempts': next});
-      // Не применяем позднюю правку раньше ранней: остаток полосы ждёт
-      // следующего flush.
-      return true;
     }
     return false;
   }
@@ -720,7 +778,7 @@ class OutboxService {
   /// существующую (новую добавлять не нужно). Операции, обрабатываемые flush
   /// (`_inflightKeys`), не трогаем.
   Future<bool> _coalesce(
-    Database db,
+    DatabaseClient db,
     String type,
     Map<String, dynamic> p,
   ) async {
@@ -803,7 +861,12 @@ class OutboxService {
           (a, b) => a['memoryId'] == b['memoryId'] && a['uid'] == b['uid'],
         );
       case 'memoryUpsert':
-        return _replaceOrMerge(db, type, p, (a, b) => a['id'] == b['id']);
+        return _replaceOrMerge(
+          db,
+          type,
+          p,
+          (a, b) => a['id'] == b['id'] && a['groupId'] == b['groupId'],
+        );
       // Наклейку двигают и убирают подряд: серверу нужно последнее
       // состояние. Убрать ещё не улетевшую — удаление незнакомой наклейки
       // сервер принимает молча.
@@ -863,7 +926,9 @@ class OutboxService {
           if (_busy(s.key)) continue;
           if (s.value['type'] == 'memoryUpsert') {
             final pp = _parseOp(s.value)?.payload;
-            if (pp != null && pp['id'] == p['id']) {
+            if (pp != null &&
+                pp['id'] == p['id'] &&
+                pp['groupId'] == p['groupId']) {
               await _store.record(s.key).delete(db);
             }
           }
@@ -878,7 +943,7 @@ class OutboxService {
   /// Возвращает true, если что-то сняли (или снимать было нечего): вызывающая
   /// операция сама в очередь не попадает — она гасит чужую, а не создаёт свою.
   Future<bool> _dropQueued(
-    Database db,
+    DatabaseClient db,
     String type,
     Map<String, dynamic> payload,
     bool Function(Map<String, dynamic> existing, Map<String, dynamic> incoming)
@@ -901,7 +966,7 @@ class OutboxService {
   }
 
   Future<bool> _replaceOrMerge(
-    Database db,
+    DatabaseClient db,
     String type,
     Map<String, dynamic> payload,
     bool Function(Map<String, dynamic> existing, Map<String, dynamic> incoming)
@@ -933,6 +998,10 @@ class OutboxService {
   // ── исполнение операций ────────────────────────────────────────────────────
   Future<bool> _apply(String type, Map<String, dynamic> p) async {
     final data = PbDataService();
+    // Идентификатор сессии проверяем до любого обращения к серверу.
+    // Это поле служебное, в тело записи воспоминания не попадает.
+    final owner = p['_owner'];
+    if (owner != null && owner != PocketBaseService().userId) return false;
     switch (type) {
       case 'memoryUpsert':
         return data.upsertMemory(

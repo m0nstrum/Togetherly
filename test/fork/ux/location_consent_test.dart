@@ -28,6 +28,13 @@ void main() {
     expect(await LocationConsent.allows('me', 'boris'), isFalse);
   });
 
+  test('home has no startup GPS read outside opt-in live sharing', () {
+    final home = File('lib/screens/home_screen.dart').readAsStringSync();
+    expect(home, contains('LiveLocationService.instance.resumeIfEnabled('));
+    expect(home, isNot(contains('Geolocator.')));
+    expect(home, isNot(contains('_fetchUserLocation(')));
+  });
+
   test('сервис: согласие проверяется до старта, «Выключить» шлёт стоп', () {
     final src = File(
       'lib/services/live_location_service.dart',

@@ -6,7 +6,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
+import '../services/photo_sender.dart';
+import '../widgets/photo_progress.dart';
 import '../widgets/note_editor_sheet.dart';
 import '../widgets/mood_image.dart';
 import '../widgets/storage_image.dart';
@@ -14,11 +15,11 @@ import 'package:flutter/material.dart';
 import '../theme/fonts.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:image_picker/image_picker.dart';
-import '../services/pb_media_service.dart';
-import '../services/widget_anim_service.dart';
+import '../services/live_photo.dart';
+import '../widgets/photo_composer.dart';
 import '../services/plus_service.dart';
 import '../services/ui_prefs.dart';
-import '../dict_strings.dart' show ruEn, trKey, zhForEnglishIfZh;
+import '../dict_strings.dart' show ruEn, trKey;
 import '../models/widget_panels.dart';
 import '../widgets/miss_widget_card.dart';
 import '../widgets/together_track_card.dart';
@@ -37,13 +38,10 @@ import '../models/widget_data.dart';
 import '../models/year_progress.dart';
 import '../models/user_data.dart';
 import '../models/mood_entry.dart';
-import '../models/memory.dart';
 import '../services/media_service.dart';
 import '../services/pocketbase_service.dart';
 import '../services/rewarded_ad_service.dart';
-import '../services/pb_auth_service.dart';
 import '../services/pb_data_service.dart';
-import '../services/memory_repository.dart';
 import '../services/miss_you_repository.dart';
 import '../services/home_widget_service.dart';
 import '../services/level_service.dart';
@@ -63,16 +61,18 @@ import '../theme/profile_theme.dart';
 import '../widgets/common/m3_loading.dart';
 import '../widgets/pair_preview_divider.dart';
 import 'home/widgets/mood_picker_dialog.dart';
-import 'home/widgets/photo_day_carousel_editor.dart';
-import 'home/widgets/memory_photo_picker.dart';
+import 'widget_screen/photo_collection_editor.dart';
 import 'postcard/postcard_editor_screen.dart';
 import '../widgets/common/app_dialog.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/widget_content_view.dart';
 import 'widget_screen/text_editor_sheet.dart';
 import 'widget_screen/photo_source_sheet.dart';
-import 'widget_screen/photo_destination_sheet.dart';
 import 'widget_screen/music_editor_sheet.dart';
+import '../models/ios_widget_gaps.dart';
+import '../theme/motion.dart';
+import 'widget_screen/installed_widgets.dart';
+import 'widget_screen/widget_hub.dart';
 import 'widget_screen/catalog.dart';
 import 'widget_screen/catalog_panels.dart';
 import 'widget_screen/controls.dart';
@@ -93,6 +93,7 @@ class WidgetScreen extends StatefulWidget {
   final TimerService timerService;
   final MascotService mascotService;
   final AppTheme theme;
+  final HomeWidgetService? photoStore;
 
   /// Открыт по тапу на парный виджет рабочего стола — сразу разворачиваем
   /// карточку «Парный виджет» и прокручиваем к ней (правка фото/музыки и т.д.).
@@ -107,6 +108,7 @@ class WidgetScreen extends StatefulWidget {
     required this.timerService,
     required this.mascotService,
     required this.theme,
+    this.photoStore,
     this.openPairEditorOnStart = false,
   });
 
@@ -123,6 +125,8 @@ class _WidgetScreenState extends State<WidgetScreen>
   ColorScheme get _cs => ProfileTheme.themeFor(_t).colorScheme;
   PreviewStyle get _ps => PreviewStyle(_cs);
   WidgetService get _ws => widget.widgetService;
+  HomeWidgetService get _photoStore =>
+      widget.photoStore ?? HomeWidgetService.instance;
 
   /// Текст заметки на двоих — тот самый, что лежит на рабочем столе.
   ///
@@ -157,9 +161,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     if (mounted) setState(() {});
   }
 
-  // Скролл галереи + ключ карточки «Парный виджет» — чтобы прокрутить к ней
-  // при открытии по тапу на виджет рабочего стола.
-  final ScrollController _galleryScrollController = ScrollController();
+  final _hub = GlobalKey<WidgetHubState>();
   final GlobalKey _pairWidgetKey = GlobalKey();
 
   bool _canPinWidgets = false;
@@ -167,6 +169,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   late final _pinConfirmation = ForkWidgetPinConfirmation(
     installed: HomeWidget.getInstalledWidgets,
     confirmed: () async {
+      _hub.currentState?.refresh();
       await LevelService.instance.award(XpAction.setWidget);
       await UiPrefs.markWidgetPinned();
       if (mounted)
@@ -208,7 +211,10 @@ class _WidgetScreenState extends State<WidgetScreen>
   bool _isLoadingPhotoGrid = false;
 
   // Фото-виджет (личный) и Фото партнёра — две независимые карточки
-  bool _savePhotoAsMemory = true;
+  // Пока настройка этой пары не прочитана, не публикуем копию в ленту.
+  bool? _savePhotoAsMemory;
+  late String _boundGroup;
+  int _groupRevision = 0;
 
   /// Подмешивать в «Фото партнёра» его снимки из заданий дня.
   bool _partnerTaskPhotos = false;
@@ -251,6 +257,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   @override
   void initState() {
     super.initState();
+    _boundGroup = _pair.pairId;
     WidgetsBinding.instance.addObserver(this);
     _pair.addListener(_onDataChanged);
     _ws.addListener(_onDataChanged);
@@ -281,14 +288,17 @@ class _WidgetScreenState extends State<WidgetScreen>
   /// Разворачивает карточку «Парный виджет» и прокручивает к ней.
   void _openPairEditor() {
     if (!mounted) return;
+    _hub.currentState?.showCatalog();
     _panels.open(WidgetPanels.pairWidget);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = _pairWidgetKey.currentContext;
       if (ctx != null) {
         Scrollable.ensureVisible(
           ctx,
-          duration: const Duration(milliseconds: 400),
-          curve: Curves.easeInOut,
+          duration: MediaQuery.disableAnimationsOf(ctx)
+              ? Duration.zero
+              : Motion.medium4,
+          curve: Motion.standard,
           alignment: 0.0,
         );
       }
@@ -296,51 +306,44 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _loadAllInitialPrefs() async {
+    final revision = _groupRevision;
     final hws = HomeWidgetService.instance;
 
+    // У обновлений списка свой счётчик. Возврат из лаунчера или обычное
+    // сообщение сервиса не отменяет загрузку настроек группы.
+    unawaited(_loadPhotoDayPrefs());
+    unawaited(_loadPhotoDayWidgets());
     final pinSupportedFuture = _checkPinSupportSilent();
     final timerIdFuture = _loadWidgetTimerIdSilent();
     final lockScreenFuture = hws.getLockScreenMoodEnabled();
-    final photoGridCount = _ws.myData?.photoGridCount ?? 1;
-    final photoDaySaveFuture = hws.getPhotoDaySaveMemory(_pair.pairId);
-    final photoDayWidgetsFuture = _loadPhotoDayWidgetsSilent();
+    final photoGridCount = _currentWidgetData?.photoGridCount ?? 1;
     final statsFuture = _loadStatsSilent();
     final daysPhotosFuture = hws.isDaysCounterPhotosEnabled(
       groupId: _pair.pairId,
     );
-    final taskPhotosFuture = hws.getPartnerTaskPhotos();
 
     final results = await Future.wait([
       pinSupportedFuture,
       timerIdFuture,
       lockScreenFuture,
-      photoDaySaveFuture,
-      photoDayWidgetsFuture,
       statsFuture,
       daysPhotosFuture,
     ]);
 
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
     final canPin = results[0] as bool;
     final timerId = results[1] as String?;
     final lockEnabled = results[2] as bool;
-    final photoDaySave = results[3] as bool;
-    final photoDayState = results[4] as PhotoDayWidgets;
-    final statsState = results[5] as Map<String, dynamic>;
-    final daysPhotos = results[6] as bool;
-    final taskPhotos = await taskPhotosFuture;
-    if (!mounted) return;
+    final statsState = results[3] as Map<String, dynamic>;
+    final daysPhotos = results[4] as bool;
 
     setState(() {
       _canPinWidgets = canPin;
       _widgetTimerId = timerId;
       _lockScreenMoodEnabled = lockEnabled;
-      _savePhotoAsMemory = photoDaySave;
       _daysPhotosEnabled = daysPhotos;
-      _partnerTaskPhotos = taskPhotos;
       _photoGridCount = photoGridCount;
-      _photoDay = photoDayState;
       _memoriesCount = statsState['memoriesCount'] as int?;
       _drawingsCount = statsState['drawingsCount'] as int?;
       _missYouCount = statsState['missYouCount'] as int?;
@@ -350,16 +353,18 @@ class _WidgetScreenState extends State<WidgetScreen>
 
     // Post-setState async operations
     await MoodNotificationService.instance.init();
+    if (!mounted || revision != _groupRevision) return;
     if (lockEnabled) await _syncLockScreenMoodWidget(true);
   }
 
   void _startMissYouListener() {
     _missYouSub?.cancel();
+    final revision = _groupRevision;
     final groupId = _pair.pairId;
     if (groupId.isEmpty) return;
     // Live-счётчик «Я скучаю» (сумма по паре) из PB — чтения бесплатны.
     _missYouSub = MissYouRepository().watchCounts(groupId).listen((counts) {
-      if (mounted) {
+      if (mounted && revision == _groupRevision) {
         setState(() {
           _missCounts = counts;
           _missYouCount = counts.values.fold<int>(0, (s, v) => s + v);
@@ -408,6 +413,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<PhotoDayWidgets> _loadPhotoDayWidgetsSilent() => PhotoDayWidgets.load(
+    service: _photoStore,
     pairId: _pair.pairId,
     selectedPersonal: _photoDay.selectedPersonal,
     selectedPartner: _photoDay.selectedPartner,
@@ -420,104 +426,104 @@ class _WidgetScreenState extends State<WidgetScreen>
     // стол) — обновляем список виджетов, чтобы новый виджет появился сразу.
     if (state == AppLifecycleState.resumed) {
       _loadPhotoDayWidgets();
+      _hub.currentState?.refresh();
       unawaited(_checkPinnedWidgets());
     }
   }
 
-  void _loadStats() {
+  // PairData меняет активную пару на том же объекте. Храним предыдущий
+  // идентификатор отдельно, а при A → B → A различаем два входа в A.
+  bool _rebindIfNeeded() {
+    final group = _pair.pairId;
+    if (_boundGroup == group) return false;
+    _boundGroup = group;
+    _groupRevision++;
+    _loadPhotoDayDebounce?.cancel();
     _missYouSub?.cancel();
-    final groupId = _pair.pairId;
-    if (groupId.isEmpty) {
-      if (mounted) {
-        setState(() {
-          _memoriesCount = 0;
-          _drawingsCount = 0;
-          _missYouCount = 0;
-        });
-      }
-      return;
-    }
-
-    // Денормализованные счётчики из group-дока PB.
-    PbDataService().loadGroupById(groupId).then((rec) {
-      if (rec == null || !mounted) return;
-      setState(() {
-        _memoriesCount = (rec.data['memories_count'] as num?)?.toInt() ?? 0;
-        _drawingsCount = (rec.data['drawings_count'] as num?)?.toInt() ?? 0;
-      });
-    });
-
-    // Live-счётчик «Я скучаю» (сумма по паре) из PB.
-    _missYouSub = MissYouRepository().watchCounts(groupId).listen((counts) {
-      if (mounted) {
-        setState(
-          () => _missYouCount = counts.values.fold<int>(0, (s, v) => s + v),
-        );
-      }
-    });
-  }
-
-  Future<void> _loadWidgetTimerId() async {
-    final prefs = await SharedPreferences.getInstance();
-    final id = prefs.getString(_widgetTimerKey);
-    if (mounted) setState(() => _widgetTimerId = id);
+    _photoDay = PhotoDayWidgets.empty;
+    _savePhotoAsMemory = null;
+    _partnerTaskPhotos = false;
+    _photoGridPaths = [];
+    _photoGridCount = 1;
+    _isLoadingPhotoGrid = false;
+    _widgetTimerId = null;
+    _daysPhotosEnabled = false;
+    _daysPhotosBusy = false;
+    _missCounts = const {};
+    _memoriesCount = _drawingsCount = _missYouCount = null;
+    _noteText = _noteAuthor = _noteAt = '';
+    _canvases = [];
+    unawaited(_loadNote());
+    unawaited(_loadCanvases());
+    unawaited(_loadAllInitialPrefs());
+    return true;
   }
 
   Future<void> _loadPhotoDayPrefs() async {
-    final hws = HomeWidgetService.instance;
-    final save = await hws.getPhotoDaySaveMemory(_pair.pairId);
-    final tasks = await hws.getPartnerTaskPhotos();
-
-    if (mounted) {
-      setState(() {
-        _savePhotoAsMemory = save;
-        _partnerTaskPhotos = tasks;
-      });
-    }
+    final revision = _groupRevision;
+    final save = await _photoStore.getPhotoDaySaveMemory(_boundGroup);
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _savePhotoAsMemory = save);
+    final tasks = await _photoStore.getPartnerTaskPhotos();
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _partnerTaskPhotos = tasks);
   }
 
   /// Включает снимки из заданий дня в «Фото партнёра» и сразу перерисовывает
   /// виджеты: иначе человек увидел бы их только через 15 минут.
   Future<void> _togglePartnerTaskPhotos(bool value) async {
+    final revision = _groupRevision;
     setState(() => _partnerTaskPhotos = value);
-    final hws = HomeWidgetService.instance;
+    final hws = _photoStore;
     await hws.setPartnerTaskPhotos(value);
-    if (_pair.pairId.isEmpty) return;
-    await hws.refreshPhotoOfDay(_pair.pairId);
+    if (!mounted || revision != _groupRevision || _boundGroup.isEmpty) return;
+    await hws.refreshPhotoOfDay(_boundGroup);
+    if (!mounted || revision != _groupRevision) return;
     await _ws.syncNow();
   }
 
+  int _photosRevision = 0;
   Future<void> _loadPhotoDayWidgets() async {
+    final group = _pair.pairId;
+    final revision = ++_photosRevision;
     final next = await _loadPhotoDayWidgetsSilent();
-    if (!mounted) return;
+    if (!mounted || group != _pair.pairId || revision != _photosRevision)
+      return;
     setState(() => _photoDay = next);
   }
 
   Future<void> _selectPhotoDayWidget(int widgetId) async {
-    final hws = HomeWidgetService.instance;
-    final kind = await hws.getPhotoDayWidgetKind(widgetId);
-    if (!mounted) return;
+    final revision = _groupRevision;
+    final kind = await _photoStore.getPhotoDayWidgetKind(widgetId);
+    if (!mounted || revision != _groupRevision) return;
     setState(
       () => _photoDay = _photoDay.select(widgetId, partner: kind == 'partner'),
     );
   }
 
   Future<void> _toggleSavePhotoAsMemory(bool value) async {
-    final hws = HomeWidgetService.instance;
-    await hws.setPhotoDaySaveMemory(_pair.pairId, value);
-    if (mounted) setState(() => _savePhotoAsMemory = value);
+    final previous = _savePhotoAsMemory;
+    if (previous == null) return;
+    final revision = _groupRevision;
+    setState(() => _savePhotoAsMemory = null);
+    try {
+      await _photoStore.setPhotoDaySaveMemory(_boundGroup, value);
+      if (!mounted || revision != _groupRevision) return;
+      setState(() => _savePhotoAsMemory = value);
+    } catch (_) {
+      if (!mounted || revision != _groupRevision) return;
+      setState(() => _savePhotoAsMemory = previous);
+      AppSnack.error(context, _s.carouselSaveFailed);
+    }
   }
 
-  String? get _partnerSharedPreviewPath {
-    final partnerUrls =
-        _ws.firstPartnerData?.photoForPartnerUrls ?? const <String>[];
-    if (partnerUrls.isNotEmpty) return partnerUrls.first;
-
-    final singleUrl = _ws.firstPartnerData?.photoForPartnerUrl;
-    if (singleUrl != null && singleUrl.isNotEmpty) return singleUrl;
-
-    return null;
-  }
+  // Сервис может ещё завершать отвязку предыдущей пары.
+  WidgetData? get _currentWidgetData =>
+      _ws.groupId == _boundGroup ? _ws.myData : null;
+  WidgetData? get _currentPartnerData =>
+      _ws.groupId == _boundGroup ? _ws.firstPartnerData : null;
+  String? get _partnerSharedPreviewPath =>
+      _currentPartnerData?.sharedPhotos.firstOrNull;
 
   Future<void> _toggleLockScreenMood(bool value) async {
     final hws = HomeWidgetService.instance;
@@ -547,7 +553,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerEntry = partnerEntries.isNotEmpty
         ? partnerEntries.first
         : null;
-    final myName = _ws.myData?.displayName ?? '';
+    final myName = _currentWidgetData?.displayName ?? '';
     final partnerName = _pair.partnerDisplayName;
 
     // iOS: HomeWidget (LockScreenMoodWidgetProvider)
@@ -574,242 +580,48 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
   }
 
-  Future<void> _showPhotoDayPhotoSourcePicker(int widgetId) async {
-    await _selectPhotoDayWidget(widgetId);
-    if (!mounted) return;
+  WidgetPhotoEditor get _photoEditor => WidgetPhotoEditor(
+    context: context,
+    pair: _pair,
+    theme: _t,
+    widgets: _ws,
+    saveAsMemory: _savePhotoAsMemory == true,
+    select: _selectPhotoDayWidget,
+    reload: _loadPhotoDayWidgets,
+  );
 
-    final hws = HomeWidgetService.instance;
-
-    // Каждый виджет редактирует ТОЛЬКО свои фото (per-widgetId).
-    // Новый виджет открывается с пустым редактором — фото Firestore других
-    // виджетов сюда не подставляются, чтобы каждый экземпляр был уникальным.
-    final List<String> initialPaths = await hws.getPhotoDayWidgetUrls(widgetId);
-
-    final initialRotationType = await hws.getPhotoDayWidgetRotationType(
-      widgetId,
-    );
-    final initialRotationInterval = await hws.getPhotoDayWidgetRotationInterval(
-      widgetId,
-    );
-
-    if (!mounted) return;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      // Высоту редактор держит сам перетаскиванием.
-      topGap: 0,
-      builder: (ctx) => PhotoDayCarouselEditor(
-        theme: _t,
-        initialPaths: initialPaths,
-        initialRotationType: initialRotationType,
-        initialRotationInterval: initialRotationInterval,
-        onPickFromMemories: _pair.pairId.isNotEmpty
-            ? (maxCount) => MemoryPhotoPicker.show(
-                ctx,
-                groupId: _pair.pairId,
-                theme: _t,
-                maxCount: maxCount,
-                alreadySelected: initialPaths,
-              )
-            : null,
-        onSave:
-            ({
-              required paths,
-              required rotationType,
-              required rotationInterval,
-            }) async {
-              await _saveCarouselForWidget(
-                widgetId: widgetId,
-                paths: paths,
-                rotationType: rotationType,
-                rotationInterval: rotationInterval,
-              );
-            },
-      ),
-    );
-  }
-
-  Future<void> _showPhotoForPartnerSourcePicker() async {
-    if (_pair.pairId.isEmpty) return;
-
-    final initialPaths = _ws.myData?.photoForPartnerUrls ?? const <String>[];
-
-    if (!mounted) return;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      topGap: 0,
-      builder: (ctx) => PhotoDayCarouselEditor(
-        theme: _t,
-        initialPaths: initialPaths,
-        initialRotationType: 'none',
-        initialRotationInterval: 60,
-        onPickFromMemories: (maxCount) => MemoryPhotoPicker.show(
-          ctx,
-          groupId: _pair.pairId,
-          theme: _t,
-          maxCount: maxCount,
-          alreadySelected: initialPaths,
-        ),
-        onSave:
-            ({
-              required paths,
-              required rotationType,
-              required rotationInterval,
-            }) async {
-              await _savePhotosForPartner(paths);
-            },
-      ),
-    );
-  }
-
-  Future<void> _saveCarouselForWidget({
-    required int widgetId,
-    required List<String> paths,
-    required String rotationType,
-    required int rotationInterval,
-  }) async {
-    final hws = HomeWidgetService.instance;
-    final fb = MediaService();
-
-    List<String> uploadedUrls = [];
-
-    // Upload local files, keep remote urls (http/https, gs:// or sb://)
-    for (int i = 0; i < paths.length; i++) {
-      final path = paths[i];
-      if (path.startsWith('http') ||
-          path.startsWith('gs://') ||
-          path.startsWith('sb://') ||
-          path.startsWith('pb://')) {
-        // Уже загруженный URL (в т.ч. pb:// — фото «из ленты») — переиспользуем,
-        // НЕ пытаемся грузить как локальный файл (File(pb://) не существует).
-        uploadedUrls.add(path);
-      } else {
-        try {
-          final uid = PocketBaseService().userId ?? '';
-          final ts = DateTime.now().millisecondsSinceEpoch;
-          // Когда pairId пустой (соло-режим), используем uid как папку.
-          // Путь с пустым сегментом (widget//uid.jpg) сервер не принимает.
-          final folder = _pair.pairId.isNotEmpty ? _pair.pairId : uid;
-
-          if (_savePhotoAsMemory && _pair.pairId.isNotEmpty) {
-            final destination = 'memories/$folder/photo_day_$ts.jpg';
-            final uploadedUrl = await fb.uploadFile(path, destination);
-            if (uploadedUrl != null) {
-              final me = PbAuthService().currentProfile();
-              await MemoryRepository().add(
-                groupId: _pair.pairId,
-                authorName: (me?['displayName'] as String?) ?? '',
-                authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-                type: MemoryType.photo,
-                imageUrl: uploadedUrl,
-                caption: LocaleService.current.setAsPhotoOfDay,
-              );
-              uploadedUrls.add(uploadedUrl);
-            }
-          } else {
-            final uploadedUrl = await fb.uploadFile(
-              path,
-              'widget/$folder/${uid}_$ts.jpg',
-            );
-            if (uploadedUrl != null) uploadedUrls.add(uploadedUrl);
-          }
-        } catch (e) {
-          debugPrint('Failed to upload photo for carousel: $e');
-        }
-      }
-    }
-
-    // Per-widget URL-набор: каждый экземпляр виджета держит СВОИ фото.
-    await hws.setPhotoDayWidgetUrls(widgetId, uploadedUrls);
-
-    // Личный фото-виджет — всегда custom (без режима «случайное из воспоминаний»).
-    await hws.setPhotoDayWidgetMode(widgetId, 'custom');
-    await hws.setPhotoDayWidgetRotationType(widgetId, rotationType);
-    await hws.setPhotoDayWidgetRotationInterval(widgetId, rotationInterval);
-
-    // Provide the first local path for backward compatibility preview logic
-    if (paths.isNotEmpty) {
-      await hws.setPhotoDayWidgetCustomPath(widgetId, paths.first);
-    }
-
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-
-    // Набор уже сохранён — дальше идёт наполнение самого виджета: скачать
-    // каждый снимок, ужать, положить в контейнер. Восемь фото по мобильной
-    // сети — это минуты, и всё это время лист держал человека спиннером
-    // («после добавления фото бесконечная загрузка», 04.09.2026). Ждём
-    // недолго и отпускаем: обновление доделает себя само, а следующий заход
-    // на экран покажет результат.
+  bool _editingPhotos = false;
+  Future<void> _editPhotos(
+    Future<void> Function(WidgetPhotoEditor) action,
+  ) async {
+    if (!mounted || _editingPhotos) return;
+    _editingPhotos = true;
     try {
-      await hws
-          .refreshPhotoOfDay(_pair.pairId, widgetId: widgetId)
-          .timeout(const Duration(seconds: 12));
-    } on TimeoutException {
-      debugPrint('_saveCarouselForWidget: виджет наполнится в фоне');
+      await action(_photoEditor);
+    } finally {
+      _editingPhotos = false;
     }
-    await _loadPhotoDayWidgets();
   }
 
-  Future<void> _savePhotosForPartner(List<String> paths) async {
-    final fb = MediaService();
-    final uid = PocketBaseService().userId ?? '';
-    final groupId = _pair.pairId;
-    if (uid.isEmpty || groupId.isEmpty) return;
+  Future<void> _showPhotoDayPhotoSourcePicker(int widgetId) =>
+      _editPhotos((editor) => editor.open(widgetId: widgetId));
 
-    final uploadedUrls = <String>[];
+  Future<void> _showPhotoForPartnerSourcePicker() =>
+      _editPhotos((editor) => editor.open());
 
-    for (final path in paths) {
-      if (path.startsWith('http') ||
-          path.startsWith('gs://') ||
-          path.startsWith('sb://') ||
-          path.startsWith('pb://')) {
-        uploadedUrls.add(path);
-        continue;
-      }
-
-      try {
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final uploadedUrl = await fb.uploadFile(
-          path,
-          'widget/$groupId/${uid}_partner_$ts.jpg',
-        );
-        if (uploadedUrl != null) {
-          uploadedUrls.add(uploadedUrl);
-        }
-      } catch (e) {
-        debugPrint('Failed to upload photo for partner widget: $e');
-      }
-    }
-
-    await _ws.updatePhotoForPartnerCarousel(uploadedUrls);
-    // Не вызываем refreshPhotoOfDay здесь: виджет «Фото партнёра» на ЭТОМ устройстве
-    // показывает фото ПАРТНЁРА, а не мои. Устройство партнёра обновится само через
-    // Firestore-листенер, когда получит изменение моего документа.
-    await _loadPhotoDayWidgets();
-  }
-
-  Future<void> _clearPhotosForPartner() async {
-    await _ws.clearPhotoForPartner();
-    await _loadPhotoDayWidgets();
-    if (!mounted) return;
-    _liveSnack(LocaleService.current.photosForPartnerRemoved);
-  }
+  Future<void> _clearPhotosForPartner() =>
+      _editPhotos((editor) => editor.clearForPartner());
 
   Future<void> _renamePhotoDayWidget(int widgetId, String nextName) async {
+    final revision = _groupRevision;
     final trimmedName = nextName.trim();
-    await HomeWidgetService.instance.setPhotoDayWidgetName(
-      widgetId,
-      trimmedName,
-    );
-    if (!mounted) return;
+    await _photoStore.setPhotoDayWidgetName(widgetId, trimmedName);
+    if (!mounted || revision != _groupRevision) return;
     setState(() => _photoDay = _photoDay.renamed(widgetId, trimmedName));
   }
 
   void _showPhotoDayWidgetNameEditor(int widgetId, int index) {
+    final revision = _groupRevision;
     _showTextEditor(
       title: _s.edit,
       hint: _s.name,
@@ -817,15 +629,20 @@ class _WidgetScreenState extends State<WidgetScreen>
           ? _photoDay.names[widgetId]!
           : _s.widgetSlotTitle(index),
       maxLength: 40,
-      onSave: (value) => _renamePhotoDayWidget(widgetId, value),
+      onSave: (value) => mounted && revision == _groupRevision
+          ? _renamePhotoDayWidget(widgetId, value)
+          : Future.value(),
     );
   }
 
   Future<void> _selectWidgetTimer(TimerItem timer) async {
+    final revision = _groupRevision;
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted || revision != _groupRevision) return;
     await prefs.setString(_widgetTimerKey, timer.id);
-    if (mounted) setState(() => _widgetTimerId = timer.id);
-    await HomeWidgetService.instance.syncTimer(timer, groupId: _pair.pairId);
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _widgetTimerId = timer.id);
+    await HomeWidgetService.instance.syncTimer(timer, groupId: _boundGroup);
   }
 
   Future<void> _pinWidget(String qualifiedName, {String? widgetType}) async {
@@ -915,13 +732,15 @@ class _WidgetScreenState extends State<WidgetScreen>
   @override
   void didUpdateWidget(WidgetScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.pairData.pairId != widget.pairData.pairId) {
-      // Сменилась группа — загружаем выбор таймера для новой группы
-      _loadWidgetTimerId();
-      _loadStats();
-      _loadPhotoDayPrefs();
-      _loadPhotoDayWidgets();
+    if (oldWidget.pairData != _pair) {
+      oldWidget.pairData.removeListener(_onDataChanged);
+      _pair.addListener(_onDataChanged);
     }
+    if (oldWidget.widgetService != _ws) {
+      oldWidget.widgetService.removeListener(_onDataChanged);
+      _ws.addListener(_onDataChanged);
+    }
+    _rebindIfNeeded();
     // Тап по парному виджету, когда вкладка «Виджеты» уже открыта (initState
     // не пересоздаётся) — ловим переход флага false→true.
     if (!oldWidget.openPairEditorOnStart && widget.openPairEditorOnStart) {
@@ -941,19 +760,21 @@ class _WidgetScreenState extends State<WidgetScreen>
     _timerService.removeListener(_onDataChanged);
     _moodService.removeListener(_onDataChanged);
     _mascotService.removeListener(_onDataChanged);
-    _galleryScrollController.dispose();
     _panels.dispose();
     super.dispose();
   }
 
   void _onDataChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final changed = _rebindIfNeeded();
+    setState(() {});
+    if (changed) return;
     // Обновляем уведомление при изменении настроения
     if (_lockScreenMoodEnabled) {
       _syncLockScreenMoodWidget(true);
     }
     // Если изменились фото-сетки партнёра — обновляем нативный виджет
-    final partnerGridUrls = _ws.firstPartnerData?.photoGridUrls ?? [];
+    final partnerGridUrls = _currentPartnerData?.photoGridUrls ?? [];
     if (partnerGridUrls.isNotEmpty && _pair.pairId.isNotEmpty) {
       HomeWidgetService.instance.refreshPhotoGrid(_pair.pairId);
     }
@@ -1011,78 +832,39 @@ class _WidgetScreenState extends State<WidgetScreen>
               ),
         SafeArea(
           bottom: false,
-          child: Column(
-            children: [
-              _buildHeader(),
-              Expanded(
-                child: SingleChildScrollView(
-                  controller: _galleryScrollController,
-                  physics: const BouncingScrollPhysics(),
-                  padding: EdgeInsets.fromLTRB(
-                    20,
-                    8,
-                    20,
-                    120 + MediaQuery.of(context).padding.bottom,
-                  ),
-                  child: Column(
-                    children: [
-                      // ── Виджетов нет у системы, а не у нас ──
-                      IosWidgetsUnavailable(cs: _cs),
-                      // ── Открытки ──
-                      _buildPostcardBanner(),
-                      const SizedBox(height: 16),
-                      // ── Галерея виджетов рабочего стола ──
-                      _buildWidgetGallery(),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+          child: WidgetHub(
+            key: _hub,
+            cs: _cs,
+            service: _ws,
+            paired: _pair.isPaired,
+            supported:
+                !Platform.isIOS ||
+                iosWidgetsSupported(Platform.operatingSystemVersion),
+            catalog: _buildWidgetGallery,
+            onPostcard: _openPostcard,
+            editors: {
+              InstalledKind.petal: _buildTimerSelector,
+              // AppWidgetManager возвращает виджеты всех пар. Редактор
+              // экземпляра доступен только для текущей группы.
+              if ((_pair.isPaired || _pair.isSolo) &&
+                  (!Platform.isAndroid || _photoDay.personalIds.isNotEmpty))
+                InstalledKind.ownPhoto: _buildPhotoDayExpandedContent,
+              if (_pair.isPaired) ...{
+                InstalledKind.pair: _buildPairWidgetExpandedContent,
+                InstalledKind.days: _buildDaysPhotosCard,
+                if (!Platform.isAndroid || _photoDay.partnerIds.isNotEmpty)
+                  InstalledKind.partnerPhoto: _buildPartnerPhotoExpandedContent,
+                InstalledKind.grid: _buildPhotoGridExpandedContent,
+              },
+            },
+            actions: {
+              InstalledKind.timer: _openTimerSelectorSheet,
+              if (_pair.isPaired && PlusService.instance.active)
+                InstalledKind.note: _editNote,
+            },
           ),
         ),
       ],
-    );
-  }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // HEADER
-  // ════════════════════════════════════════════════════════════════════════════
-
-  /// Шапка каталога.
-  ///
-  /// Раньше это была строка ростом с четверть экрана: квадрат-иконка,
-  /// «Виджеты» кеглем 30 и рядом текстовая кнопка «Сбросить» такого же веса,
-  /// как заголовок. Сброс стирает всё содержимое виджета — действие редкое и
-  /// необратимое, кричать ему незачем, поэтому оно ушло в иконку с подсказкой.
-  Widget _buildHeader() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 8, 12, 4),
-      child: Row(
-        children: [
-          Text(
-            _s.widgetsTitle,
-            style: TextStyle(
-              fontFamily: 'Unbounded',
-              fontSize: 24,
-              fontWeight: FontWeight.w800,
-              fontVariations: const [FontVariation('wght', 800)],
-              letterSpacing: -0.8,
-              color: _cs.onSurface,
-            ),
-          ),
-          const Spacer(),
-          if (_ws.myData != null && !_ws.myData!.isEmpty)
-            IconButton(
-              onPressed: _confirmClearAll,
-              tooltip: _s.resetWidget,
-              icon: Icon(
-                Icons.restart_alt_rounded,
-                size: 22,
-                color: _cs.onSurfaceVariant,
-              ),
-            ),
-        ],
-      ),
     );
   }
 
@@ -1091,8 +873,8 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildWidgetPreview() {
-    final my = _ws.myData ?? WidgetData(uid: '');
-    final partner = _ws.firstPartnerData ?? WidgetData(uid: '');
+    final my = _currentWidgetData ?? WidgetData(uid: '');
+    final partner = _currentPartnerData ?? WidgetData(uid: '');
 
     // Те же источники фото, что и в нативном виджете (_syncToNativeWidget).
     final myPhoto = WidgetService.pairPhotoOfMine(my);
@@ -1107,12 +889,14 @@ class _WidgetScreenState extends State<WidgetScreen>
             children: [
               Icon(Icons.phone_android_rounded, size: 14, color: _t.textMuted),
               const SizedBox(width: 6),
-              Text(
-                _s.desktopPreview,
-                style: AppFonts.onest(
-                  size: 12,
-                  weight: 600,
-                  color: _t.textMuted,
+              Expanded(
+                child: Text(
+                  _s.desktopPreview,
+                  style: AppFonts.onest(
+                    size: 12,
+                    weight: 600,
+                    color: _cs.onSurfaceVariant,
+                  ),
                 ),
               ),
             ],
@@ -1508,10 +1292,11 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Перечитать заметку: её правят и отсюда, и прямо с рабочего стола.
   Future<void> _loadNote() async {
+    final revision = _groupRevision;
     // Пара на первом кадре ещё может не приехать, поэтому есть запасной путь:
     // указатель, который пишет сам сервис виджетов.
     var g = _pair.pairId;
-    if (g.isEmpty) {
+    if (g.isEmpty && revision == 0) {
       g = await HomeWidget.getWidgetData<String>('note_latest_group') ?? '';
     }
     if (g.isEmpty) g = 'solo';
@@ -1519,12 +1304,17 @@ class _WidgetScreenState extends State<WidgetScreen>
     final author =
         await HomeWidget.getWidgetData<String>('note_${g}_author') ?? '';
     final at = await HomeWidget.getWidgetData<String>('note_${g}_time') ?? '';
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() {
       _noteText = text;
       _noteAuthor = author;
       _noteAt = at;
     });
+  }
+
+  Future<void> _editNote() async {
+    await showNoteEditorSheet(context, groupId: _pair.pairId);
+    if (mounted) await _loadNote();
   }
 
   /// Заметка на двоих, карточкой M3.
@@ -1544,10 +1334,7 @@ class _WidgetScreenState extends State<WidgetScreen>
         ? (
             label: _s.tgNoteWrite,
             icon: Icons.edit_note_rounded,
-            onTap: () async {
-              await showNoteEditorSheet(context, groupId: _pair.pairId);
-              await _loadNote();
-            },
+            onTap: _editNote,
           )
         : null,
     sizes: [
@@ -1831,12 +1618,13 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Подтягивает холсты и сразу готовит картинки для виджета.
   Future<void> _loadCanvases() async {
+    final revision = _groupRevision;
     try {
       final list = await CanvasStorageService.instance.getCanvases(
         widget.userData.uid,
         groupId: _pair.pairId,
       );
-      if (!mounted) return;
+      if (!mounted || revision != _groupRevision) return;
       setState(() => _canvases = list);
       await _sync.canvas();
     } catch (e) {
@@ -1955,45 +1743,19 @@ class _WidgetScreenState extends State<WidgetScreen>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(left: 2, top: 6, bottom: 14),
-          child: Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: _cs.secondaryContainer,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  Icons.dashboard_customize_rounded,
-                  size: 18,
-                  color: _cs.onSecondaryContainer,
-                ),
+          padding: const EdgeInsets.fromLTRB(4, 8, 4, 12),
+          child: Semantics(
+            header: true,
+            child: Text(
+              _s.homeScreenWidgets,
+              style: AppFonts.onest(
+                size: 18,
+                weight: 700,
+                color: _cs.onSurface,
               ),
-              const SizedBox(width: 11),
-              // Заголовок обязан ужиматься: Unbounded 20 плюс системный шрифт
-              // 1.3 на экране 320 точек вылезал вправо на 88 пикселей
-              // (эмулятор, `wm size 720x1600` + `wm density 360`).
-              Expanded(
-                child: Text(
-                  LocaleService.current.homeScreenWidgets,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: 'Unbounded',
-                    fontSize: 20,
-                    fontWeight: FontWeight.w800,
-                    fontVariations: const [FontVariation('wght', 800)],
-                    letterSpacing: -0.5,
-                    color: _cs.onSurface,
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
-
         if (!isPaired) ...[NotPairedBanner(t: _t), const SizedBox(height: 16)],
 
         ..._sections(cards, isPaired),
@@ -2195,7 +1957,7 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Экран покупки — с карточки виджета, который закрыт замком.
   /// Пол партнёра для подписей его настроения; пусто — общая подпись.
-  String get _partnerGender => _ws.firstPartnerData?.gender ?? '';
+  String get _partnerGender => _currentPartnerData?.gender ?? '';
 
   void _openPlusScreen() => Navigator.of(
     context,
@@ -2305,6 +2067,9 @@ class _WidgetScreenState extends State<WidgetScreen>
     // С выбором размера превью и кнопка работают с выбранным вариантом,
     // без него — со старыми параметрами карточки.
     final hasSizes = sizes.isNotEmpty;
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(14) > 18;
     final choiceKey = widgetType ?? qualifiedName;
     final index = hasSizes
         ? (_panels.sizeOf(choiceKey) ?? 0).clamp(0, sizes.length - 1)
@@ -2324,26 +2089,28 @@ class _WidgetScreenState extends State<WidgetScreen>
             behavior: HitTestBehavior.opaque,
             child: Row(
               children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _cs.primaryContainer,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Center(
-                    child: SvgPicture.string(
-                      svgString,
-                      width: 22,
-                      height: 22,
-                      colorFilter: ColorFilter.mode(
-                        _cs.onPrimaryContainer,
-                        BlendMode.srcIn,
+                if (!compact) ...[
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: _cs.primaryContainer,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Center(
+                      child: SvgPicture.string(
+                        svgString,
+                        width: 22,
+                        height: 22,
+                        colorFilter: ColorFilter.mode(
+                          _cs.onPrimaryContainer,
+                          BlendMode.srcIn,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
+                  const SizedBox(width: 10),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2374,7 +2141,13 @@ class _WidgetScreenState extends State<WidgetScreen>
                 // Чип замка — метка «это по Плюсу» у самой карточки. Стоит
                 // рядом с названием, а не поверх превью: смысл витрины в том,
                 // чтобы виджет было видно.
-                if (locked)
+                if (locked && compact)
+                  Icon(
+                    Icons.lock_rounded,
+                    semanticLabel: 'Togetherly+',
+                    color: _cs.onSurfaceVariant,
+                  )
+                else if (locked)
                   Container(
                     margin: const EdgeInsets.only(left: 8),
                     padding: const EdgeInsets.fromLTRB(8, 4, 10, 4),
@@ -2481,14 +2254,17 @@ class _WidgetScreenState extends State<WidgetScreen>
           // восемь ярких кнопок подряд превращают каталог в рекламный щит.
           if (locked) ...[
             const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              height: 44,
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: double.infinity,
+                minHeight: 48,
+              ),
               child: FilledButton.tonalIcon(
                 onPressed: _openPlusScreen,
                 icon: const Icon(Icons.lock_open_rounded, size: 18),
                 label: Text(
                   _s.plusUnlock,
+                  textAlign: TextAlign.center,
                   style: AppFonts.onest(size: 14, weight: 700),
                 ),
                 // Тональная заливка оставлена намеренно (восемь ярких кнопок
@@ -2502,14 +2278,17 @@ class _WidgetScreenState extends State<WidgetScreen>
           ] else ...[
             if (extraAction != null) ...[
               const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                height: 44,
+              ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: double.infinity,
+                  minHeight: 48,
+                ),
                 child: FilledButton.tonalIcon(
                   onPressed: extraAction.onTap,
                   icon: Icon(extraAction.icon, size: 18),
                   label: Text(
                     extraAction.label,
+                    textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontFamily: 'Onest',
                       fontSize: 14,
@@ -2524,15 +2303,18 @@ class _WidgetScreenState extends State<WidgetScreen>
           ],
           if (!locked && _canPinWidgets) ...[
             const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              height: 44,
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: double.infinity,
+                minHeight: 48,
+              ),
               child: FilledButton.icon(
                 onPressed: () =>
                     _pinWidget(effectiveName, widgetType: widgetType),
                 icon: const Icon(Icons.add_to_home_screen_rounded, size: 18),
                 label: Text(
                   LocaleService.current.addToHomeScreen,
+                  textAlign: TextAlign.center,
                   style: const TextStyle(
                     fontFamily: 'Onest',
                     fontSize: 14,
@@ -2663,6 +2445,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _buyDaysPhotos() async {
+    final revision = _groupRevision;
     final ud = widget.userData;
     if (_daysPhotosBusy || ud.ownsFeature(UserData.featureDaysWidgetPhotos)) {
       return;
@@ -2675,17 +2458,20 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
     setState(() => _daysPhotosBusy = true);
     final ok = await ud.purchaseFeature(UserData.featureDaysWidgetPhotos);
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() => _daysPhotosBusy = false);
     if (ok) {
       await _setDaysPhotos(true); // сразу включаем после покупки
-      if (mounted) _showDaysPhotosSnack(LocaleService.current.daysPhotosDone);
+      if (mounted && revision == _groupRevision && _daysPhotosEnabled) {
+        _showDaysPhotosSnack(LocaleService.current.daysPhotosDone);
+      }
     } else {
       _showDaysPhotosSnack(LocaleService.current.purchaseFailedTryLater);
     }
   }
 
   Future<void> _setDaysPhotos(bool enabled) async {
+    final revision = _groupRevision;
     setState(() {
       _daysPhotosEnabled = enabled;
       _daysPhotosBusy = true;
@@ -2699,7 +2485,7 @@ class _WidgetScreenState extends State<WidgetScreen>
       myAvatarUrl: widget.userData.avatarUrl,
       partnerAvatarUrl: _pair.partnerAvatarUrl,
     );
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() {
       _daysPhotosEnabled = applied;
       _daysPhotosBusy = false;
@@ -2904,9 +2690,11 @@ class _WidgetScreenState extends State<WidgetScreen>
                   ),
                 ),
                 Switch.adaptive(
-                  value: _savePhotoAsMemory,
+                  value: _savePhotoAsMemory == true,
                   activeColor: _t.primary,
-                  onChanged: _toggleSavePhotoAsMemory,
+                  onChanged: _savePhotoAsMemory == null
+                      ? null
+                      : _toggleSavePhotoAsMemory,
                 ),
               ],
             ),
@@ -2920,11 +2708,11 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
         : LocaleService.current.partnerFallback;
-    final partnerSharedCount = _ws.firstPartnerData?.sharedPhotoCount ?? 0;
+    final partnerSharedCount = _currentPartnerData?.sharedPhotoCount ?? 0;
     // Сколько фото показываю партнёру я. Одиночное поле считается за фото,
     // даже когда карусель пуста: у пар, отправлявших фото сразу по обоим
     // направлениям, живо именно оно — и именно его человек не мог убрать.
-    final mySharedCount = _ws.myData?.sharedPhotoCount ?? 0;
+    final mySharedCount = _currentWidgetData?.sharedPhotoCount ?? 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2959,34 +2747,15 @@ class _WidgetScreenState extends State<WidgetScreen>
           ),
         ),
         const SizedBox(height: 16),
-        SizedBox(
-          width: double.infinity,
-          height: 48,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [_t.primary.withOpacity(0.92), _t.primary],
-              ),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: ElevatedButton.icon(
-              onPressed: _showPhotoForPartnerSourcePicker,
-              icon: const Icon(Icons.favorite_rounded, size: 18),
-              label: Text(
-                LocaleService.current.selectPhotosForPartner,
-                style: AppFonts.onest(size: 13, weight: 700),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.transparent,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                elevation: 0,
-              ),
-            ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          onPressed: _showPhotoForPartnerSourcePicker,
+          icon: const Icon(Icons.favorite_rounded, size: 18),
+          label: Text(
+            LocaleService.current.selectPhotosForPartner,
+            textAlign: TextAlign.center,
           ),
         ),
         if (mySharedCount > 0) ...[
@@ -3121,7 +2890,7 @@ class _WidgetScreenState extends State<WidgetScreen>
 
         // Счёт фото в виджете
         final int photoCount = isPartner
-            ? (_ws.firstPartnerData?.sharedPhotoCount ?? 0)
+            ? (_currentPartnerData?.sharedPhotoCount ?? 0)
             : (_photoDay.urls[widgetId]?.length ?? 0);
 
         final rotationType = _photoDay.rotationType[widgetId] ?? 'unlock';
@@ -3311,11 +3080,12 @@ class _WidgetScreenState extends State<WidgetScreen>
       LocaleService.current.intervalLabel(minutes);
 
   Future<void> _showPartnerWidgetRotationEditor(int widgetId) async {
+    final revision = _groupRevision;
     await _selectPhotoDayWidget(widgetId);
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
-    final hws = HomeWidgetService.instance;
-    final partnerCount = _ws.firstPartnerData?.sharedPhotoCount ?? 0;
+    final hws = _photoStore;
+    final partnerCount = _currentPartnerData?.sharedPhotoCount ?? 0;
     // Сырое значение бывает `none` (пока снимок был один) — в редакторе это
     // выглядело как «режим не выбран». Показываем тот, который и так работает.
     String rotationType = rotationTypeForEditor(
@@ -3325,7 +3095,7 @@ class _WidgetScreenState extends State<WidgetScreen>
       widgetId,
     );
 
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     await showModalSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -3472,6 +3242,10 @@ class _WidgetScreenState extends State<WidgetScreen>
                     height: 50,
                     child: ElevatedButton(
                       onPressed: () async {
+                        if (!mounted || revision != _groupRevision) {
+                          Navigator.pop(ctx);
+                          return;
+                        }
                         await hws.setPhotoDayWidgetRotationType(
                           widgetId,
                           canRotate ? rotationType : 'none',
@@ -3480,11 +3254,13 @@ class _WidgetScreenState extends State<WidgetScreen>
                           widgetId,
                           rotationInterval,
                         );
-                        await hws.refreshPhotoOfDay(
-                          _pair.pairId,
-                          widgetId: widgetId,
-                        );
-                        if (mounted) {
+                        if (mounted && revision == _groupRevision) {
+                          await hws.refreshPhotoOfDay(
+                            _boundGroup,
+                            widgetId: widgetId,
+                          );
+                        }
+                        if (mounted && revision == _groupRevision) {
                           await _loadPhotoDayWidgets();
                         }
                         if (ctx.mounted) Navigator.pop(ctx);
@@ -3530,8 +3306,8 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerEntry = partnerEntries.isNotEmpty
         ? partnerEntries.first
         : null;
-    final myName = _ws.myData?.displayName.isNotEmpty == true
-        ? _ws.myData!.displayName
+    final myName = _currentWidgetData?.displayName.isNotEmpty == true
+        ? _currentWidgetData!.displayName
         : s.me;
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
@@ -3688,8 +3464,12 @@ class _WidgetScreenState extends State<WidgetScreen>
         _buildMyTile(),
         const SizedBox(height: 12),
         _buildPartnerTile(),
-        const SizedBox(height: 12),
-        _buildSettingsSection(),
+        if (_currentWidgetData != null && !_currentWidgetData!.isEmpty)
+          TextButton.icon(
+            onPressed: _confirmClearAll,
+            icon: const Icon(Icons.restart_alt_rounded),
+            label: Text(_s.resetWidget),
+          ),
       ],
     );
   }
@@ -3699,7 +3479,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildMyTile() {
-    final data = _ws.myData ?? WidgetData(uid: '');
+    final data = _currentWidgetData ?? WidgetData(uid: '');
 
     return CatalogGlassCard(
       cs: _cs,
@@ -3725,25 +3505,28 @@ class _WidgetScreenState extends State<WidgetScreen>
                 ),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.myWidget,
-                    style: AppFonts.onest(
-                      size: 16,
-                      weight: 800,
-                      color: _t.textPrimary,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _s.myWidget,
+                      style: AppFonts.onest(
+                        size: 16,
+                        weight: 800,
+                        color: _t.textPrimary,
+                      ),
                     ),
-                  ),
-                  Text(
-                    _s.tapToEdit,
-                    style: AppFonts.onest(size: 11, color: _t.textMuted),
-                  ),
-                ],
+                    Text(
+                      _s.tapToEdit,
+                      style: AppFonts.onest(
+                        size: 11,
+                        color: _cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              const Spacer(),
-              EditBadge(t: _t),
             ],
           ),
           const SizedBox(height: 16),
@@ -3752,10 +3535,8 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.emoji_emotions_outlined,
-            iconColor: _t.iconMood,
             label: _s.mood,
             value: data.hasMood ? data.localizedMoodLabel : null,
-            valueColor: Colors.white,
             trailing: data.hasMood
                 ? ClipOval(
                     child: MoodImage(
@@ -3777,7 +3558,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.chat_bubble_outline_rounded,
-            iconColor: _t.primary,
             label: _s.status,
             value: data.hasStatus ? data.status : null,
             onTap: () => _showTextEditor(
@@ -3792,7 +3572,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.mail_outline_rounded,
-            iconColor: _t.primary,
             label: _s.message,
             value: data.hasMessage ? '«${data.message}»' : null,
             onTap: () => _showTextEditor(
@@ -3807,7 +3586,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.photo_camera_outlined,
-            iconColor: _t.iconPost,
             label: _s.photo,
             value: data.hasPhoto ? _s.photoUploaded : null,
             // Строка ведёт в выбор нового снимка, а миниатюра — в просмотр
@@ -3869,12 +3647,20 @@ class _WidgetScreenState extends State<WidgetScreen>
                   )
                 : null,
             onTap: () => _pickPhoto(),
-            onClear: data.hasPhoto ? () => _ws.clearPhoto() : null,
+            onClear: !data.hasPhoto
+                ? null
+                : LivePhoto.isReference(data.photoUrl)
+                ? () => PhotoSession.run(
+                    pair: _pair,
+                    mounted: () => mounted,
+                    action: (session) =>
+                        _removeLivePhoto(session, data.photoUrl),
+                  )
+                : () => _ws.clearPhoto(),
           ),
           SlotRow(
             cs: _cs,
             icon: Icons.music_note_rounded,
-            iconColor: _t.iconCalendar,
             label: _s.music,
             value: data.hasMusic
                 ? '${data.musicTitle} — ${data.musicArtist}'
@@ -3892,7 +3678,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildPartnerTile() {
-    final partner = _ws.firstPartnerData ?? WidgetData(uid: '');
+    final partner = _currentPartnerData ?? WidgetData(uid: '');
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
         : _s.partner;
@@ -3937,57 +3723,28 @@ class _WidgetScreenState extends State<WidgetScreen>
                     : Icon(Icons.person_rounded, color: _t.textMuted, size: 22),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.widgetOfPartner(partnerName),
-                    style: AppFonts.onest(
-                      size: 16,
-                      weight: 800,
-                      color: _t.textPrimary,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _s.widgetOfPartner(partnerName),
+                      style: AppFonts.onest(
+                        size: 16,
+                        weight: 800,
+                        color: _t.textPrimary,
+                      ),
                     ),
-                  ),
-                  Text(
-                    partner.isEmpty ? _s.emptyYet : _s.updated,
-                    style: AppFonts.onest(size: 11, color: _t.textMuted),
-                  ),
-                ],
-              ),
-              const Spacer(),
-              if (!partner.isEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.green.shade50,
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: Colors.green.shade400,
-                          shape: BoxShape.circle,
-                        ),
+                    Text(
+                      partner.isEmpty ? _s.emptyYet : _s.updated,
+                      style: AppFonts.onest(
+                        size: 11,
+                        color: _cs.onSurfaceVariant,
                       ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Live',
-                        style: AppFonts.onest(
-                          size: 11,
-                          weight: 700,
-                          color: Colors.green.shade600,
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
+              ),
             ],
           ),
           const SizedBox(height: 16),
@@ -3996,10 +3753,8 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.emoji_emotions_outlined,
-            iconColor: _t.iconMood,
             label: _s.mood,
             value: partner.hasMood ? partner.localizedMoodLabel : null,
-            valueColor: Colors.white,
             trailing: partner.hasMood
                 ? ClipOval(
                     child: MoodImage(
@@ -4014,7 +3769,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.chat_bubble_outline_rounded,
-            iconColor: _t.primary,
             label: _s.status,
             value: partner.hasStatus ? partner.status : null,
             onOpen: () => _openPartnerText(
@@ -4027,7 +3781,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.mail_outline_rounded,
-            iconColor: _t.primary,
             label: _s.message,
             value: partner.hasMessage ? '«${partner.message}»' : null,
             onOpen: () => _openPartnerText(
@@ -4041,7 +3794,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.photo_camera_outlined,
-            iconColor: _t.iconPost,
             label: _s.photo,
             value: hasPartnerPhoto ? _s.watchAction : null,
             onOpen: () => openWidgetPhotoView(
@@ -4100,7 +3852,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.music_note_rounded,
-            iconColor: _t.iconCalendar,
             label: _s.music,
             value: partner.hasMusic
                 ? '${partner.musicTitle} — ${partner.musicArtist}'
@@ -4141,81 +3892,6 @@ class _WidgetScreenState extends State<WidgetScreen>
       authorAvatarUrl: _pair.partnerAvatarUrl,
       updatedAt: partner.updatedAt,
       quoted: quoted,
-    );
-  }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // SETTINGS SECTION
-  // ════════════════════════════════════════════════════════════════════════════
-
-  Widget _buildSettingsSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 10),
-          child: Row(
-            children: [
-              Icon(Icons.tune_rounded, size: 16, color: _t.textMuted),
-              const SizedBox(width: 6),
-              Text(
-                _s.widgetSettings,
-                style: AppFonts.onest(
-                  size: 13,
-                  weight: 700,
-                  color: _t.textSecondary,
-                ),
-              ),
-            ],
-          ),
-        ),
-        CatalogGlassCard(
-          cs: _cs,
-          child: Column(
-            children: [
-              SettingToggle(
-                t: _t,
-                icon: Icons.photo_library_outlined,
-                iconColor: _t.iconPost,
-                title: _s.photoToMemoryLane,
-                subtitle: _s.autoSavePhotoToMemories,
-                value: _ws.autoSendPhotoToMemory,
-                onChanged: (v) => _ws.setAutoSendPhotoToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.chat_outlined,
-                iconColor: _t.primary,
-                title: _s.messagestoMemoryLane,
-                subtitle: _s.autoSaveMessages,
-                value: _ws.autoSendMessageToMemory,
-                onChanged: (v) => _ws.setAutoSendMessageToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.music_note_outlined,
-                iconColor: _t.iconCalendar,
-                title: _s.musicToMemoryLane,
-                subtitle: _s.autoSaveTracks,
-                value: _ws.autoSendMusicToMemory,
-                onChanged: (v) => _ws.setAutoSendMusicToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.calendar_month_outlined,
-                iconColor: _t.iconMood,
-                title: _s.moodToCalendar,
-                subtitle: _s.autoMarkMoodCalendar,
-                value: _ws.autoSendMoodToCalendar,
-                onChanged: (v) => _ws.setAutoSendMoodToCalendar(v),
-              ),
-            ],
-          ),
-        ),
-      ],
     );
   }
 
@@ -4443,23 +4119,23 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _pickPhotoGridSlot(int index) async {
-    final source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoSourceSheet(theme: _t),
+    final revision = _groupRevision;
+    final source = await showAppSheet<ImageSource>(
+      context,
+      builder: (_) => const PhotoSourceSheet(),
     );
-    if (source == null) return;
+    if (source == null || !mounted || revision != _groupRevision) return;
 
     final picker = ImagePicker();
     final picked = await safePick(
       () => picker.pickImage(source: source, imageQuality: 85),
     );
-    if (picked == null || !mounted) return;
+    if (picked == null || !mounted || revision != _groupRevision) return;
 
     // Клетка сетки квадратная, поэтому кадр без обрезки теряет края.
     final path =
         await cropPhoto(picked.path, accentColor: _t.primary) ?? picked.path;
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
     setState(() {
       final paths = List<String>.from(_photoGridPaths);
@@ -4472,12 +4148,20 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _syncPhotoGrid() async {
-    if (_isLoadingPhotoGrid) return;
+    final revision = _groupRevision;
+    final groupId = _boundGroup;
+    final uid = PocketBaseService().userId;
+    bool active() =>
+        mounted &&
+        revision == _groupRevision &&
+        _ws.groupId == groupId &&
+        uid == PocketBaseService().userId;
+    if (_isLoadingPhotoGrid || groupId.isEmpty || uid == null || !active()) {
+      return;
+    }
     setState(() => _isLoadingPhotoGrid = true);
     try {
       final fb = MediaService();
-      final uid = PocketBaseService().userId ?? '';
-      final groupId = _pair.pairId;
 
       // 1. Заливаем каждое выбранное фото на сервер
       final List<String> uploadedUrls = [];
@@ -4486,18 +4170,30 @@ class _WidgetScreenState extends State<WidgetScreen>
         if (path.isEmpty) continue;
         final ts = DateTime.now().millisecondsSinceEpoch;
         final dest = 'widget/$groupId/${uid}_grid_${i}_$ts.jpg';
-        final url = await fb.uploadFile(path, dest);
-        if (url != null) uploadedUrls.add(url);
+        final result = await fb.uploadFileWithReason(
+          path,
+          dest,
+          active: active,
+          privateStill: true,
+        );
+        if (!mounted || !active()) return;
+        final url = result.ref;
+        if (url == null) {
+          AppSnack.error(context, _s.failedUploadPhoto);
+          return;
+        }
+        uploadedUrls.add(url);
       }
 
-      // 2. Сохраняем МОИ настройки в Firestore (партнёр увидит эти фото)
+      // 2. Сохраняем всю подборку, которую увидит партнёр.
       await _ws.updatePhotoGrid(_photoGridCount, uploadedUrls);
+      if (!active()) return;
 
       // 3. Обновляем виджет рабочего стола (показывает фото ПАРТНЁРА,
       //    т.е. для нас самих здесь ничего не изменится, но инициализируем)
       await HomeWidgetService.instance.refreshPhotoGrid(groupId);
 
-      if (mounted) {
+      if (mounted && active()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(LocaleService.current.widgetAddedToHome),
@@ -4508,7 +4204,9 @@ class _WidgetScreenState extends State<WidgetScreen>
     } catch (e) {
       debugPrint('_syncPhotoGrid failed: $e');
     } finally {
-      if (mounted) setState(() => _isLoadingPhotoGrid = false);
+      if (mounted && revision == _groupRevision) {
+        setState(() => _isLoadingPhotoGrid = false);
+      }
     }
   }
 
@@ -4517,108 +4215,22 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   // ════════════════════════════════════════════════════════════════════════════
-  // POSTCARD BANNER
+  // DIALOGS / EDITORS
   // ════════════════════════════════════════════════════════════════════════════
 
-  Widget _buildPostcardBanner() {
-    return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => PostcardEditorScreen(
-            userData: widget.userData,
-            pairData: _pair,
-            theme: _t,
-            timerStartDate: _widgetTimer?.startDate,
-          ),
-          settings: const RouteSettings(name: '/postcard_editor'),
+  void _openPostcard() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PostcardEditorScreen(
+          userData: widget.userData,
+          pairData: _pair,
+          theme: _t,
+          timerStartDate: _widgetTimer?.startDate,
         ),
-      ),
-      // Заливка темы, а НЕ `primaryContainer`. У тем, нарисованных руками,
-      // контейнер берётся из `primaryLight` — «чуть тонированного фона», — и на
-      // светлой теме баннер сливался со страницей: контраст 1,00 у Фиолетовой,
-      // 1,04 у Вишнёвой. Замер по всем 25 палитрам в обеих яркостях: заливка
-      // единственная роль, которую видно везде (худший случай 2,05), у
-      // контейнера 1,00, у secondaryContainer 1,05, у surfaceContainerHigh 1,01.
-      child: Builder(
-        builder: (context) {
-          final fill = _t.fillColor;
-          final ink = AppThemes.onColor(fill, mode: _t.brightness);
-          return Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-            decoration: BoxDecoration(
-              color: fill,
-              borderRadius: BorderRadius.circular(30),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: ink.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(17),
-                  ),
-                  child: Center(
-                    child: Icon(Icons.mail_rounded, color: ink, size: 26),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        LocaleService.current.createPostcardTitle,
-                        style: TextStyle(
-                          fontFamily: 'Unbounded',
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                          fontVariations: const [FontVariation('wght', 800)],
-                          color: ink,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        LocaleService.current.createPostcardSubtitle,
-                        style: TextStyle(
-                          fontFamily: 'Onest',
-                          fontVariations: const [FontVariation('wght', 400)],
-                          fontSize: 12.5,
-                          color: ink.withValues(alpha: 0.82),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                // Кружок наоборот: чернила заливкой, стрелка цветом баннера. На
-                // насыщенном фоне `primary` тонул — он и сам тёмный тон акцента.
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(color: ink, shape: BoxShape.circle),
-                  child: Icon(
-                    Icons.arrow_forward_ios_rounded,
-                    color: fill,
-                    size: 15,
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
+        settings: const RouteSettings(name: '/postcard_editor'),
       ),
     );
   }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // NOT PAIRED PLACEHOLDER
-  // ════════════════════════════════════════════════════════════════════════════
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // DIALOGS / EDITORS
-  // ════════════════════════════════════════════════════════════════════════════
 
   void _showMoodPicker() {
     // Единый общий пикер (с вкладкой «Самочувствие»). setMoodForToday внутри
@@ -4662,273 +4274,103 @@ class _WidgetScreenState extends State<WidgetScreen>
     );
   }
 
-  /// Живое фото: короткое видео из галереи вместо снимка.
-  ///
-  /// Кадры из него делает сервер — телефон партнёра не должен разбирать видео
-  /// (`MediaMetadataRetriever` тратит 100–200 мс на кадр, и на слабом аппарате
-  /// пульс рвётся). Здесь только: взять файл, залить, дождаться раскадровки,
-  /// сохранить её для нативной стороны.
-  void _liveSnack(String text) {
-    if (!mounted) return;
-    // Сообщения живого фото написаны парой «русский / английский»; китайский
-    // берёт перевод английской половины.
-    ScaffoldMessenger.of(
+  Future<void> _pickPhoto() => PhotoSession.run(
+    pair: _pair,
+    mounted: () => mounted,
+    action: _choosePhoto,
+  );
+
+  Future<void> _removeLivePhoto(PhotoSession session, String? original) async {
+    if (!LivePhoto.isReference(original)) return;
+    final confirmed = await AppDialog.confirm(
       context,
-    ).showSnackBar(SnackBar(content: Text(zhForEnglishIfZh(text))));
-  }
-
-  Future<void> _pickLiveVideo() async {
-    final ru = LocaleService.instance.isRussian;
-    final picker = ImagePicker();
-    // Берём `pickMedia`, а не `pickVideo`: гифка в галерее лежит среди
-    // фотографий, и выбор видео её просто не показывает — в сборке preview.167
-    // живое фото из гифки поставить было нельзя вовсе. Здесь же нельзя задать
-    // `maxDuration`, поэтому длину ограничивает сервер (он берёт первые
-    // полторы секунды), а вес — проверка ниже.
-    final picked = await safePick(() => picker.pickMedia());
-    if (picked == null || !mounted) return;
-
-    if (!WidgetAnimService.isSupportedSource(picked.path)) {
-      _liveSnack(
-        ru
-            ? 'Для живого фото нужно видео или гифка'
-            : 'A live photo needs a video or a GIF',
-      );
-      return;
-    }
-
-    final file = File(picked.path);
-    final size = await file.length();
-    if (size > WidgetAnimService.maxSourceBytes) {
-      if (!mounted) return;
-      final video = WidgetAnimService.isVideoSource(picked.path);
-      _liveSnack(
-        ru
-            ? (video
-                  ? 'Видео слишком большое — выберите короче'
-                  : 'Гифка слишком большая — выберите полегче')
-            : (video
-                  ? 'This video is too large — pick a shorter one'
-                  : 'This GIF is too large — pick a lighter one'),
-      );
-      return;
-    }
-
-    _showPhotoLoader();
-    try {
-      // Прежняя раскадровка больше не нужна, а её файл занимает место.
-      await WidgetAnimService.instance.clear();
-      final uid = PocketBaseService().userId ?? '';
-      final ref = await PbMediaService().uploadFile(
-        picked.path,
-        uid: uid,
-        groupId: _pair.pairId,
-        kind: 'widget_anim',
-      );
-      // Ссылка приходит как pb://media/<id>/<file> — нам нужен только id записи.
-      final mediaId = (ref ?? '').split('/').length > 3
-          ? ref!.split('/')[3]
-          : '';
-      if (mediaId.isEmpty) throw Exception('upload failed');
-
-      final ready = await WidgetAnimService.instance.fetch(mediaId);
-      if (ready == null) throw Exception('prepare failed');
-
-      await HomeWidget.saveWidgetData<String>(
-        WidgetAnimService.keyPath,
-        ready.path,
-      );
-      await HomeWidget.saveWidgetData<String>(
-        WidgetAnimService.keyManifest,
-        ready.manifest,
-      );
-      await HomeWidget.updateWidget(name: 'LoveWidgetProvider');
-      if (mounted) {
-        Navigator.of(context).pop();
-        _liveSnack(ru ? 'Живое фото в виджете' : 'Live photo is in the widget');
-      }
-    } catch (e) {
-      debugPrint('_pickLiveVideo failed: $e');
-      if (mounted) {
-        Navigator.of(context).pop();
-        _liveSnack(
-          ru
-              ? 'Не получилось — попробуйте ещё раз'
-              : 'Failed — please try again',
-        );
-      }
-    }
-  }
-
-  Future<void> _pickPhoto() async {
-    final liveActive = await WidgetAnimService.instance.isActive();
-    if (!mounted) return;
-    final choice = await showModalBottomSheet<Object>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoSourceSheet(theme: _t, liveActive: liveActive),
+      title: trKey('liveRemove'),
+      message: trKey('liveRemoveHint'),
+      confirmLabel: trKey('liveRemove'),
+      destructive: true,
     );
-    if (choice == null || !mounted) return;
-    if (choice == kPickLiveVideo) {
-      await _pickLiveVideo();
-      return;
+    bool samePhoto() =>
+        session.active() &&
+        _ws.groupId == session.audience.group &&
+        _ws.myData?.photoUrl == original;
+    if (!mounted || !confirmed || !samePhoto()) return;
+    final removed = await withPhotoProgress(
+      context,
+      () => _ws.clearPhoto(stillCurrent: session.active, expected: original),
+    );
+    if (!mounted || !session.active()) return;
+    if (removed) {
+      AppSnack.success(context, trKey('liveRemoved'));
+    } else {
+      AppSnack.error(context, trKey('quickWidgetFailed'));
     }
+  }
+
+  Future<void> _choosePhoto(PhotoSession session) async {
+    final current = _currentWidgetData?.photoUrl;
+    final choice = await showAppSheet<Object>(
+      context,
+      builder: (_) => PhotoSourceSheet(
+        allowLive: session.audience.group.isNotEmpty,
+        liveActive: LivePhoto.isReference(current),
+      ),
+    );
+    if (choice == null || !mounted || !session.active()) return;
     if (choice == kDropLiveVideo) {
-      await WidgetAnimService.instance.clear();
-      if (!mounted) return;
-      _liveSnack(ruEn('Живое фото убрано', 'Live photo removed'));
+      await _removeLivePhoto(session, current);
       return;
     }
-    final source = choice as ImageSource;
-
-    final picker = ImagePicker();
-    final file = await safePick(
-      () => picker.pickImage(
-        source: source,
-        imageQuality: 85,
-        maxWidth: 1920,
-        maxHeight: 1920,
-      ),
-    );
-    if (file == null || !mounted) return;
-
-    // Кадр на рабочем столе обрезается по ячейке, и решать, что останется в
-    // кадре, должен человек, а не BoxFit.cover. Отказ от кроппера означает
-    // «оставить как есть», а не отмену постановки фото.
-    final photoPath =
-        await cropPhoto(file.path, accentColor: _t.primary) ?? file.path;
-    if (!mounted) return;
-
-    // Соло-режим: партнёра/воспоминаний нет — старое поведение (только мой виджет).
-    if (_pair.pairId.isEmpty) {
-      _showPhotoLoader();
-      await _ws.updatePhoto(photoPath);
-      if (mounted) Navigator.of(context).pop(); // закрываем лоадер
-      return;
-    }
-
-    // Куда отправить фото — три независимых тумблера (запоминаются).
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    final dest = await showModalSheet<PhotoDestinations>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoDestinationSheet(
-        theme: _t,
-        partnerName: _pair.partnerName,
-        initialToPairWidget:
-            prefs.getBool('widget_sendPhotoToPairWidget') ?? true,
-        initialToPartnerWidget:
-            prefs.getBool('widget_sendPhotoToPartnerWidget') ?? true,
-        initialToMemories: _ws.autoSendPhotoToMemory,
-      ),
-    );
-    if (dest == null || !mounted) return;
-    if (!dest.toPairWidget && !dest.toPartnerWidget && !dest.toMemories) return;
-
-    // Запоминаем выбор для следующего раза.
-    await prefs.setBool('widget_sendPhotoToPairWidget', dest.toPairWidget);
-    await prefs.setBool(
-      'widget_sendPhotoToPartnerWidget',
-      dest.toPartnerWidget,
-    );
-    await _ws.setAutoSendPhotoToMemory(dest.toMemories);
-
-    if (!mounted) return;
-    _showPhotoLoader();
-
-    // Один аплоад → раздаём по выбранным направлениям.
-    final fb = MediaService();
-    final uid = PocketBaseService().userId ?? '';
-    final ts = DateTime.now().millisecondsSinceEpoch;
-    final url = await fb.uploadFile(
-      photoPath,
-      'widget/${_pair.pairId}/${uid}_$ts.jpg',
-    );
-
-    var memoryFailed = false;
-    if (url != null) {
-      // 1. Парный виджет (моя половина + у партнёра как фолбэк).
-      if (dest.toPairWidget) {
-        await _ws.updatePhotoUrl(url);
-      }
-      // 2. Виджет «Фото партнёра» — то, что осознанно показываем партнёру.
-      if (dest.toPartnerWidget) {
-        await _ws.updatePhotoForPartnerUrl(url);
-        await HomeWidgetService.instance.refreshPhotoOfDay(_pair.pairId);
-        await _loadPhotoDayWidgets();
-      }
-      // 3. Лента воспоминаний.
-      if (dest.toMemories) {
-        try {
-          final me = PbAuthService().currentProfile();
-          final created = await MemoryRepository().add(
-            groupId: _pair.pairId,
-            authorName: (me?['displayName'] as String?) ?? '',
-            authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-            type: MemoryType.photo,
-            imageUrl: url,
-            caption: LocaleService.current.widgetPhotoCaption,
-          );
-          // add() == null → тихий дроп (нет сессии/пустой groupId): фото ушло в
-          // виджет, но не в ленту. Раньше это молча терялось — теперь фиксируем и
-          // сообщаем пользователю, а не делаем вид, что всё сохранилось.
-          if (created == null && mounted) {
-            unawaited(
-              Sentry.captureMessage(
-                'Widget photo: memory add returned null (не добавилось в ленту)',
-                withScope: (s) {
-                  s.level = SentryLevel.error;
-                  s.setExtra('isLoggedIn', PocketBaseService().isLoggedIn);
-                  s.setExtra('userIdNull', PocketBaseService().userId == null);
-                  s.setExtra('pairIdEmpty', _pair.pairId.isEmpty);
-                },
+    final video = choice == kPickLiveVideo;
+    Future<String?> pickAgain() async {
+      if (!mounted || !session.active()) return null;
+      final picker = ImagePicker();
+      final file = await safePick(
+        () => video
+            ? picker.pickMedia()
+            : picker.pickImage(
+                source: choice as ImageSource,
+                imageQuality: 85,
+                maxWidth: 1920,
+                maxHeight: 1920,
               ),
+        onError: (_) {
+          if (mounted && session.active()) {
+            AppSnack.error(
+              context,
+              choice == ImageSource.camera
+                  ? LocaleService.current.cameraPermissionDenied
+                  : trKey('quickBadPhoto'),
             );
-            memoryFailed = true;
           }
-        } catch (e) {
-          debugPrint('Widget → Memory (photo) failed: $e');
-          memoryFailed = true;
-        }
+        },
+      );
+      if (file == null || !mounted || !session.active()) return null;
+      return video
+          ? file.path
+          : await cropPhoto(file.path, accentColor: _t.primary) ?? file.path;
+    }
+
+    final path = await pickAgain();
+    if (path == null || !mounted || !session.active()) return;
+    if (session.audience.group.isEmpty) {
+      final ok = await withPhotoProgress(context, () => _ws.updatePhoto(path));
+      if (mounted && session.active() && !ok) {
+        AppSnack.error(context, LocaleService.current.failedUploadPhoto);
       }
+      return;
     }
-
-    if (mounted) Navigator.of(context).pop(); // закрываем лоадер
-    if (mounted && url == null) {
-      // Загрузка не удалась (сеть/сессия). Раньше лоадер просто исчезал без
-      // объяснений — теперь честно сообщаем, как на главном экране.
-      AppSnack.error(context, LocaleService.current.failedUploadPhoto);
-    } else if (mounted && memoryFailed) {
-      AppSnack.error(context, LocaleService.current.memoryNotSaved);
-    }
-  }
-
-  void _showPhotoLoader() {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: Center(
-          child: Container(
-            padding: const EdgeInsets.all(32),
-            decoration: BoxDecoration(
-              color: _t.cardSurface,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                M3Loading(color: _t.primaryLight),
-                const SizedBox(height: 16),
-                Text(_s.uploadingPhoto, style: AppFonts.onest(size: 14)),
-              ],
-            ),
-          ),
-        ),
-      ),
+    await composePhoto(
+      context,
+      session: session,
+      changes: _pair.manager,
+      partnerName: _pair.partnerDisplayName,
+      widgets: _ws,
+      path: path,
+      video: video,
+      widgetOnly: video,
+      replace: pickAgain,
+      fromGallery: choice != ImageSource.camera,
+      onPartnerSent: _loadPhotoDayWidgets,
     );
   }
 

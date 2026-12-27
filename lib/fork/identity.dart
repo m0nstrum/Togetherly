@@ -21,6 +21,9 @@ abstract final class ForkIdentity {
   static const String inviteScheme = 'tethered';
 
   /// Прямой deep link приглашения (для QR). Пустой код — пустая строка.
-  static String inviteDeepLink(String inviteCode) =>
-      inviteCode.trim().isEmpty ? '' : '$inviteScheme://invite/$inviteCode';
+  static String inviteDeepLink(String inviteCode, {String fragment = ''}) {
+    if (inviteCode.trim().isEmpty) return '';
+    final link = '$inviteScheme://invite/$inviteCode';
+    return fragment.isEmpty ? link : '$link#$fragment';
+  }
 }

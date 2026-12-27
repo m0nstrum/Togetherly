@@ -167,19 +167,25 @@ abstract final class ForkNotice {
     VoidCallback? retry,
   }) {
     final text = what == null ? failure.text : '$what. ${failure.text}';
+    final actionColor = Theme.of(context).colorScheme.onErrorContainer;
     _show(
       context,
       text,
       error: true,
       action: failure == ForkFailure.mediaPermission
           ? SnackBarAction(
+              textColor: actionColor,
               label: ruEn('Открыть настройки', 'Open settings'),
               onPressed: () {
                 unawaited(openSystemAppSettings());
               },
             )
           : retry != null && failure.retryable
-          ? SnackBarAction(label: ruEn('Повторить', 'Retry'), onPressed: retry)
+          ? SnackBarAction(
+              textColor: actionColor,
+              label: ruEn('Повторить', 'Retry'),
+              onPressed: retry,
+            )
           : null,
     );
   }
@@ -209,7 +215,11 @@ abstract final class ForkNotice {
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text(text),
+          // SnackBar defaults assume an inverseSurface background.
+          content: Text(
+            text,
+            style: error ? TextStyle(color: cs.onErrorContainer) : null,
+          ),
           behavior: SnackBarBehavior.floating,
           backgroundColor: error ? cs.errorContainer : null,
           duration: Duration(seconds: action != null ? 6 : 4),

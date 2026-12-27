@@ -283,11 +283,8 @@ class _PushTaskHandler extends TaskHandler {
           'Партнёр';
       if (groupId.isEmpty || partnerUid.isEmpty) return;
 
-      // Изолят свежий — поднимаем клиент PB и восстанавливаем сессию из
-      // SharedPreferences (тот же AsyncAuthStore, что и в главном изоляте;
-      // токен уже на диске после входа). Свой getInstance читает с диска →
-      // видит актуальную сессию.
-      await PocketBaseService().init();
+      // В фоновом изоляте сессия доступна только для чтения.
+      await PocketBaseService().init(background: true);
       if (!PocketBaseService().isLoggedIn) {
         return; // сессии ещё нет — повтор на watchdog (onRepeatEvent)
       }

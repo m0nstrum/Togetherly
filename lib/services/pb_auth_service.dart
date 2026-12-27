@@ -7,9 +7,9 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 import '../models/session_restore.dart';
 import '../utils/auth_failure.dart';
 import 'home_widget_service.dart';
+import 'device_session.dart';
 import 'pocketbase_service.dart';
 import '../fork/e2e/fork_e2e.dart';
-import '../fork/ui/session_note.dart'; // fork (UX A13)
 
 /// Аутентификация через PocketBase (миграция Firebase→PB, Этап 6, слой Auth).
 ///
@@ -37,8 +37,22 @@ class PbAuthService {
 
   bool get isLoggedIn => _svc.isLoggedIn;
 
-  /// Регистрация по email/паролю. Создаёт запись в `users`, входит, проставляет
-  /// `firebase_uid`. Возвращает запись профиля или null.
+  // Ошибка клиента содержит URL и ответ сервера. Для диагностики достаточно
+  // этапа и статуса. Оригинал передаём только вызывающему экрану.
+  void _failure(String operation, Object error, {bool report = false}) {
+    final status = error is ClientException
+        ? 'HTTP ${error.statusCode}'
+        : error is TimeoutException
+        ? 'timeout'
+        : 'failed';
+    final message = 'PbAuth.$operation $status';
+    debugPrint(message);
+    if (report) {
+      unawaited(Sentry.captureMessage(message, level: SentryLevel.warning));
+    }
+  }
+
+  /// Регистрация по email и паролю с восстановлением потерянного ответа.
   Future<RecordModel?> signUpWithEmail({
     required String email,
     required String password,
@@ -47,13 +61,20 @@ class PbAuthService {
     // Таймаут на сетевые вызовы: на iOS наблюдалась «бесконечная загрузка» —
     // если запрос повисал без таймаута, спиннер регистрации крутился вечно.
     // По таймауту бросаем → экран входа покажет ошибку (а не вечный спиннер).
-    const netTimeout = Duration(seconds: 20);
     // Создание аккаунта тяжелее входа: сервер пишет запись и прогоняет свои
     // обработчики. В вечер 14.08.2026, когда людей набежало тридцать в минуту,
     // ответ шёл по двадцать пять секунд — клиент сдавался на двадцатой, а
     // аккаунт при этом создавался. Человек видел «Сервер не отвечает», жал
     // ещё раз и получал «почта занята»: 408 таких обрывов за десять минут.
     const createTimeout = Duration(seconds: 45);
+    final client = _pb;
+    final current = client.sessionGuard();
+    void checkAccount() {
+      if (!identical(client, _pb) || !current()) {
+        throw StateError('Сессия изменилась');
+      }
+    }
+
     try {
       try {
         await _pb
@@ -74,10 +95,8 @@ class PbAuthService {
         // пускает — регистрация состоялась, и пугать человека нечем.
         debugPrint('PbAuth: создание не ответило вовремя, проверяем входом');
         try {
-          await _pb
-              .collection(_usersCol)
-              .authWithPassword(email, password)
-              .timeout(netTimeout);
+          checkAccount();
+          await client.authWithPassword(email, password);
         } on ClientException catch (e) {
           // Вход не пустил: создание до сервера так и не дошло, аккаунта нет.
           // Это обрыв связи, а не неверная почта (TOG-16): отказ входа экран
@@ -87,8 +106,7 @@ class PbAuthService {
           }
           rethrow;
         }
-        await _ensureProfile(displayName: displayName);
-        return _svc.currentUser;
+        return await _ensureProfile(displayName: displayName);
       } on ClientException catch (e) {
         // «Почта занята» сразу после нашей же попытки — почти всегда наш
         // предыдущий запрос, который доехал до базы, но не вернулся. Пароль тот
@@ -96,122 +114,45 @@ class PbAuthService {
         // и человек увидит привычный разговор про занятую почту.
         if (AuthFailure.of(e) != AuthFailure.emailTaken) rethrow;
         debugPrint('PbAuth: почта занята, пробуем войти своим же паролем');
-        await _pb
-            .collection(_usersCol)
-            .authWithPassword(email, password)
-            .timeout(netTimeout);
-        await _ensureProfile(displayName: displayName);
-        return _svc.currentUser;
+        checkAccount();
+        await client.authWithPassword(email, password);
+        return await _ensureProfile(displayName: displayName);
       }
       // Сразу входим (create не авторизует). Если сервер задумался, пробуем
       // ещё раз: аккаунт уже создан, и терять его из-за одной медленной минуты
       // нельзя — человек получал ошибку и уходил, а почта оставалась занятой.
       // За сутки таких обрывов 18.
       try {
-        await _pb
-            .collection(_usersCol)
-            .authWithPassword(email, password)
-            .timeout(netTimeout);
+        checkAccount();
+        await client.authWithPassword(email, password);
       } on TimeoutException {
         debugPrint('PbAuth: вход после регистрации не успел, пробуем ещё раз');
-        await _pb
-            .collection(_usersCol)
-            .authWithPassword(email, password)
-            .timeout(netTimeout);
+        checkAccount();
+        await client.authWithPassword(email, password);
       }
-      await _ensureProfile(displayName: displayName);
-      return _svc.currentUser;
-    } on ClientException catch (e) {
-      // Если пользователь уже создан (create прошёл), но authWithPassword
-      // упал — выходим, чтобы не оставаться в частичном state.
-      if (e.statusCode == 400 || e.statusCode == 403) {
-        try {
-          _svc.signOut();
-        } catch (_) {}
-      }
-      debugPrint('PbAuth.signUpWithEmail failed: $e');
-      rethrow;
-    } catch (e, st) {
-      debugPrint('PbAuth.signUpWithEmail failed: $e');
-      debugPrintStack(stackTrace: st);
-      unawaited(
-        Sentry.captureException(
-          e,
-          stackTrace: st,
-          withScope: (s) {
-            s.setExtra('reason', 'signUpWithEmail failed');
-          },
-        ),
-      );
+      return await _ensureProfile(displayName: displayName);
+    } catch (e) {
+      _failure('signUp', e, report: e is! ClientException && e is! StateError);
       rethrow;
     }
   }
 
-  /// Вход по email/паролю.
+  /// Вход по email/паролю. Профиль возвращается только для этого аккаунта.
   Future<RecordModel?> signInWithEmail({
     required String email,
     required String password,
   }) async {
     // Таймаут: на iOS «бесконечная загрузка» при повисшем без таймаута запросе.
-    const netTimeout = Duration(seconds: 20);
     try {
-      await _pb
-          .collection(_usersCol)
-          .authWithPassword(email, password)
-          .timeout(netTimeout);
-      await _ensureProfile();
-      return _svc.currentUser;
-    } catch (e, st) {
-      final cred =
-          e is ClientException && (e.statusCode == 400 || e.statusCode == 403);
-      // Мигрированный из Firebase юзер: scrypt-хеш в PB не переносится, поэтому
-      // первый вход паролем падает (cred-ошибка). «Мост» просит сервер проверить
-      // пароль в Firebase Auth и, если верный, перенести его в PB → повторяем
-      // вход. Ноль писем/сброса для основной массы юзеров (см. migrate_bridge).
-      if (cred && await _tryFirebaseBridge(email, password)) {
-        await _pb
-            .collection(_usersCol)
-            .authWithPassword(email, password)
-            .timeout(netTimeout);
-        await _ensureProfile();
-        return _svc.currentUser;
-      }
-      debugPrint('PbAuth.signInWithEmail failed: $e');
-      // Неверный пароль/почта (400/403) — пользовательская ошибка, не баг:
-      // не шумим в Bugsink. Остальное (5xx, сеть, неожиданное) — репортим.
-      if (!cred) {
-        unawaited(
-          Sentry.captureException(
-            e,
-            stackTrace: st,
-            withScope: (s) {
-              s.setExtra('reason', 'signInWithEmail failed');
-            },
-          ),
-        );
-      }
-      rethrow;
-    }
-  }
-
-  /// «Мост» миграции паролей Firebase→PB: при первом входе мигрированного юзера
-  /// (в PB ещё нет пароля) сервер (pb_hook `/api/migrate/verify-password`)
-  /// проверяет email+пароль в Firebase Auth и при успехе записывает пароль в
-  /// PB-запись. true → пароль перенесён, можно повторить authWithPassword.
-  /// Никаких писем/сброса. Сервер — migrate_bridge.pb.js апстрима (в форке нет).
-  Future<bool> _tryFirebaseBridge(String email, String password) async {
-    try {
-      final res = await _pb
-          .send(
-            '/api/migrate/verify-password',
-            method: 'POST',
-            body: {'email': email, 'password': password},
-          )
-          .timeout(const Duration(seconds: 15));
-      return res is Map && res['ok'] == true;
+      await _pb.authWithPassword(email, password);
+      return await _ensureProfile();
     } catch (e) {
-      debugPrint('PbAuth._tryFirebaseBridge failed: $e');
-      return false;
+      final expected =
+          e is StateError ||
+          (e is ClientException &&
+              (e.statusCode == 400 || e.statusCode == 403));
+      _failure('signIn', e, report: !expected);
+      rethrow;
     }
   }
 
@@ -225,6 +166,8 @@ class PbAuthService {
     required String current,
     required String fresh,
   }) async {
+    final client = _pb;
+    final same = client.sessionGuard();
     final uid = _svc.userId ?? '';
     final email = (currentProfile()?['email'] ?? '').toString();
     if (uid.isEmpty || email.isEmpty) {
@@ -240,7 +183,10 @@ class PbAuthService {
             'passwordConfirm': fresh,
           },
         );
-    await _pb.collection(_usersCol).authWithPassword(email, fresh);
+    if (!identical(client, _pb) || !same() || _svc.userId != uid) {
+      throw StateError('Сессия изменилась');
+    }
+    await client.authWithPassword(email, fresh);
   }
 
   /// Письмо для сброса пароля.
@@ -265,7 +211,7 @@ class PbAuthService {
       }
       await _pb.collection(_usersCol).requestPasswordReset(email.trim());
     } catch (e) {
-      debugPrint('PbAuth.sendPasswordReset failed: $e');
+      _failure('sendPasswordReset', e);
       rethrow;
     }
   }
@@ -320,15 +266,9 @@ class PbAuthService {
     _profileRestoreAt = now;
     final fut = () async {
       try {
-        // authRefresh кладёт в стор и токен, и запись — то есть чинит ровно то,
-        // чего не хватает. Отказ здесь не повод рвать сессию: 401/403 разберёт
-        // [signInSilently] на следующем запуске, а сеть вернётся сама.
-        await _pb
-            .collection(_usersCol)
-            .authRefresh()
-            .timeout(const Duration(seconds: 8));
+        await _pb.refreshSession();
       } catch (e) {
-        debugPrint('PbAuth.ensureProfileLoaded failed: $e');
+        _failure('ensureProfileLoaded', e);
       } finally {
         _profileRestoreInflight = null;
       }
@@ -337,50 +277,21 @@ class PbAuthService {
     return fut;
   }
 
-  /// «Тихий вход» — сессия уже персистится в authStore (SharedPreferences).
-  /// Если валидна, освежаем токен; иначе возвращаем null.
+  /// На знакомом телефоне с живым токеном запуск не требует сети.
+  /// Старую действующую сессию один раз обмениваем на ключ устройства.
   Future<RecordModel?> signInSilently() async {
     if (!_svc.isLoggedIn) return null;
+    final client = _pb;
+    if (client is DevicePocketBase &&
+        client.remembered &&
+        client.authStore.isValid) {
+      return _svc.currentUser;
+    }
     try {
-      // Таймаут: на перегруженном/медленном сервере authRefresh мог висеть очень
-      // долго. По таймауту бросаем — это НЕ 401/403, значит ниже трактуется как
-      // транзиент: валидная сессия сохраняется, запросы продолжают слать токен.
-      await _pb
-          .collection(_usersCol)
-          .authRefresh()
-          .timeout(const Duration(seconds: 8));
-    } catch (e, st) {
-      // КЛЮЧЕВОЕ: выходим (рвём persisted-сессию) ТОЛЬКО при реальной ошибке
-      // авторизации — токен отозван/протух/невалиден (401/403). Транзиентные
-      // сбои (нет сети, таймаут, DNS, 5xx, captive-portal на старте) НЕ должны
-      // уничтожать ещё валидную сессию: иначе один сетевой «чих» при запуске
-      // молча разлогинивает, и приложение каждый раз стартует БЕЗ токена —
-      // groups GET → 404 (правило viewRule), coins → 401, таймер 0, синка нет —
-      // до ручного перелогина. Это и есть «всё сбросилось». При транзиентном
-      // сбое держим текущий токен: он всё ещё валиден, запросы продолжат его
-      // слать и заработают, как только вернётся связь.
-      final isAuthError =
-          e is ClientException && (e.statusCode == 401 || e.statusCode == 403);
-      debugPrint('PbAuth.authRefresh failed (authError=$isAuthError): $e');
-      if (isAuthError) {
-        unawaited(
-          Sentry.captureException(
-            e,
-            stackTrace: st,
-            withScope: (s) {
-              s.setExtra('reason', 'authRefresh 401/403 → sign-out');
-              s.level = SentryLevel.warning;
-            },
-          ),
-        );
-        unawaited(
-          ForkSessionEnd.revoked(),
-        ); // fork (UX A13): экран входа объяснит
-        _svc.signOut();
-        return null;
-      }
-      // Транзиент — сессию сохраняем как есть.
-      return _svc.isLoggedIn ? _svc.currentUser : null;
+      await client.refreshSession();
+    } catch (_) {
+      // Сеть, прокси и временные ошибки не отзывают локальный вход.
+      debugPrint('Не удалось обновить сессию в фоне');
     }
     return _svc.isLoggedIn ? _svc.currentUser : null;
   }
@@ -398,17 +309,26 @@ class PbAuthService {
 
   /// Дозаполняет имя/аватар в профиле, если там пусто (id юзер не трогает —
   /// им управляет PocketBase). Патчит только недостающее.
-  Future<void> _ensureProfile({String? displayName, String? avatarUrl}) async {
+  Future<RecordModel?> _ensureProfile({
+    String? displayName,
+    String? avatarUrl,
+  }) async {
     final cur = _svc.currentUser;
-    if (cur == null) return;
+    if (cur == null) return null;
+    final client = _pb;
+    final same = client.sessionGuard();
+    bool active() => identical(client, _pb) && same() && _svc.userId == cur.id;
     // fork (E2E): профиль — шифром личного ключа. Ключи поднимаем сейчас, а
     // запись из ответа входа (там ещё шифр) перечитываем уже открытой.
     await ForkE2E.ensure(cur.id);
+    if (!active()) return null;
     var rec = cur;
     try {
       rec = await _pb.collection(_usersCol).getOne(cur.id);
+      if (!active() || rec.id != cur.id) return null;
       _pb.authStore.save(_pb.authStore.token, rec);
     } catch (_) {}
+    if (!active()) return null;
     final patch = <String, dynamic>{};
 
     final curName = rec.data['display_name'];
@@ -423,7 +343,7 @@ class PbAuthService {
         avatarUrl.isNotEmpty) {
       patch['avatar_url'] = avatarUrl;
     }
-    if (patch.isEmpty) return;
+    if (patch.isEmpty) return _svc.currentUser;
     try {
       final updated = await _pb
           .collection(_usersCol)
@@ -432,15 +352,15 @@ class PbAuthService {
       // поэтому _svc.currentUser/currentProfile() продолжали отдавать старые
       // имя/аватар до следующего authRefresh. Кладём обновлённую запись в стор с
       // тем же токеном — профиль становится актуальным сразу.
+      if (!active() || updated.id != cur.id) return null;
       _pb.authStore.save(_pb.authStore.token, updated);
     } catch (e) {
       // AUTH-3: глотание здесь НАМЕРЕННОЕ — дозаполнение имени/аватара это
       // best-effort обогащение, и сбой патча (напр. сетевой) не должен ронять
       // успешный вход. Профиль до-патчится при следующем входе (_ensureProfile
       // вызывается каждый раз). Ошибка видна в debug-логе.
-      debugPrint(
-        'PbAuth._ensureProfile patch failed (best-effort, ignored): $e',
-      );
+      _failure('profile', e);
     }
+    return active() ? _svc.currentUser : null;
   }
 }

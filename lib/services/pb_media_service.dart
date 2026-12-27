@@ -11,6 +11,7 @@ import 'package:pocketbase/pocketbase.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
 import '../fork/e2e/fork_e2e.dart';
+import 'device_session.dart';
 import 'pocketbase_service.dart';
 
 /// Медиа-слой PocketBase (миграция Firebase→PB, Этап 6).
@@ -64,6 +65,7 @@ class PbMediaService {
     String? uid,
     String? groupId,
     String? kind,
+    bool Function()? active,
   }) async {
     // Пустой файл сервер примет и положит в бакет нулём байт — такой файл
     // уже не открыть и не снять с него кадр. Кружки и голосовые идут сюда
@@ -82,6 +84,9 @@ class PbMediaService {
     // это решает `uploadWorthRetry`.
     for (var attempt = 1; attempt <= 2; attempt++) {
       try {
+        if (active != null && !active()) {
+          return const UploadOutcome.failed(UploadFailure.sessionExpired);
+        }
         final body = <String, dynamic>{};
         // fork: сервер форка пускает файл только с автором (`uid` = вошедший),
         // а маскот, холст и фото настроения шли без него и падали 400.
@@ -105,46 +110,37 @@ class PbMediaService {
         lastError = e;
         final code = e is ClientException ? e.statusCode : null;
         if (attempt == 2 || !uploadWorthRetry(code)) break;
-        debugPrint(
-          'PbMedia.uploadBytes: попытка $attempt не прошла ($e) — повтор',
-        );
+        debugPrint('PbMedia.uploadBytes: попытка $attempt не прошла — повтор');
         await Future<void>.delayed(const Duration(seconds: 2));
       }
     }
     final e = lastError!;
-    debugPrint('PbMedia.uploadBytes failed: $e');
+    debugPrint('PbMedia.uploadBytes failed');
     // Диагностика «не удалось загрузить фото/видео»: реальную причину (403 ACL,
     // 401 протухшая сессия, сеть, валидация) глотал только debugPrint и она не
     // была видна в проде. Кидаем в Bugsink с контекстом — статус-код у
     // ClientException укажет точную причину сбоя загрузки воспоминания.
     final statusCode = e is ClientException ? e.statusCode : null;
-    final response = e is ClientException ? e.response.toString() : null;
     final loggedIn = PocketBaseService().isLoggedIn;
     final failure = classifyUploadError(e, loggedIn: loggedIn);
     // Обрыв сети и протухшая сессия — не баги: первое лечит повтор, второе
     // вход. Их в панель не шлём, чтобы не топить настоящие отказы.
     if (!uploadErrorWorthReporting(e)) return UploadOutcome.failed(failure);
     unawaited(
-      Sentry.captureException(
-        e,
+      Sentry.captureMessage(
+        'Media upload refused',
         withScope: (s) {
           s.level = SentryLevel.warning;
-          s.setExtra('reason', 'PbMedia.uploadBytes failed');
-          s.setExtra('kind', kind ?? '(none)');
-          // Размер и срок: по ним видно, упёрлись мы в потолок или сеть молчала.
-          s.setExtra('bytes', bytes.length.toString());
-          s.setExtra('timeoutSeconds', limit.inSeconds.toString());
-          s.setExtra('hasUid', (uid != null && uid.isNotEmpty).toString());
-          s.setExtra(
-            'hasGroupId',
-            (groupId != null && groupId.isNotEmpty).toString(),
-          );
-          s.setExtra('loggedIn', loggedIn.toString());
-          s.setExtra('filename', filename);
-          s.setExtra('failure', failure.name);
-          if (statusCode != null)
-            s.setExtra('statusCode', statusCode.toString());
-          if (response != null) s.setExtra('pbResponse', response);
+          s.setContexts('media', {
+            'kind': kind,
+            'bytes': bytes.length,
+            'timeoutSeconds': limit.inSeconds,
+            'hasUid': uid?.isNotEmpty ?? false,
+            'hasGroupId': groupId?.isNotEmpty ?? false,
+            'loggedIn': loggedIn,
+            'failure': failure.name,
+            'statusCode': statusCode,
+          });
         },
       ),
     );
@@ -163,7 +159,7 @@ class PbMediaService {
     try {
       final file = File(localPath);
       if (!await file.exists()) {
-        debugPrint('PbMedia.uploadFile: файла нет: $localPath');
+        debugPrint('PbMedia.uploadFile: файла нет');
         return null;
       }
       final bytes = await file.readAsBytes();
@@ -176,7 +172,7 @@ class PbMediaService {
         kind: kind,
       );
     } catch (e) {
-      debugPrint('PbMedia.uploadFile($localPath) failed: $e');
+      debugPrint('PbMedia.uploadFile failed');
       return null;
     }
   }
@@ -255,10 +251,7 @@ class PbMediaService {
           return _fileToken;
         }
         try {
-          await _pb
-              .collection('users')
-              .authRefresh()
-              .timeout(const Duration(seconds: 8));
+          await _pb.refreshSession(after401: true);
           final tok = await _pb.files.getToken().timeout(_tokenTimeout);
           _fileToken = tok;
           _fileTokenAt = DateTime.now();

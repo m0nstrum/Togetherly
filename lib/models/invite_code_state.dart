@@ -38,22 +38,33 @@ InviteCodeState inviteCodeStateOf({
 class ConfirmedInviteCodes {
   ConfirmedInviteCodes._();
 
-  static final Map<String, String> _ownerByCode = {};
+  static final Map<String, ({String owner, String group})> _ownerByCode = {};
 
   static String _key(String code) => code.trim().toUpperCase();
 
-  static void confirm(String code, {required String ownerUid}) {
+  static void confirm(
+    String code, {
+    required String ownerUid,
+    String groupId = '',
+  }) {
     final k = _key(code);
     if (k.isEmpty || ownerUid.isEmpty) return;
-    _ownerByCode[k] = ownerUid;
+    _ownerByCode[k] = (owner: ownerUid, group: groupId);
   }
 
   static void forget(String code) => _ownerByCode.remove(_key(code));
 
-  static bool contains(String code, {required String ownerUid}) {
+  static bool contains(
+    String code, {
+    required String ownerUid,
+    String? groupId,
+  }) {
     final k = _key(code);
     if (k.isEmpty || ownerUid.isEmpty) return false;
-    return _ownerByCode[k] == ownerUid;
+    final record = _ownerByCode[k];
+    return record != null &&
+        record.owner == ownerUid &&
+        (groupId == null || record.group == groupId);
   }
 
   static void clear() => _ownerByCode.clear();

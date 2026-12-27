@@ -1,13 +1,19 @@
 import 'dart:io';
+
 import 'package:flutter/material.dart';
-import '../../../theme/fonts.dart';
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:image_picker/image_picker.dart';
-import '../../../utils/safe_pick.dart';
-import '../../../theme/app_theme.dart';
-import '../../../widgets/storage_image.dart';
-import '../../../utils/photo_crop.dart';
+
+import '../../../dict_strings.dart' show trKey;
 import '../../../services/locale_service.dart';
 import '../../../services/offline/media_cache.dart';
+import '../../../services/photo_batch.dart';
+import '../../../theme/app_theme.dart';
+import '../../../theme/fonts.dart';
+import '../../../utils/photo_crop.dart';
+import '../../../utils/safe_pick.dart';
+import '../../../widgets/storage_image.dart';
+import 'photo_selection_sheet.dart';
 
 /// Bottom-sheet редактор карусели для одного виджета "Фото-виджет".
 ///
@@ -33,7 +39,11 @@ class PhotoDayCarouselEditor extends StatefulWidget {
   /// Callback для выбора фото из ленты воспоминаний.
   /// Принимает [maxCount] — сколько ещё фото можно добавить.
   /// Возвращает список URL выбранных фотографий.
-  final Future<List<String>> Function(int maxCount)? onPickFromMemories;
+  final Future<List<String>> Function(int maxCount, List<String> selected)?
+  onPickFromMemories;
+  final bool forPartner;
+  final bool alsoFeed;
+  final Future<List<String>> Function(int remaining)? onPickFromDevice;
 
   const PhotoDayCarouselEditor({
     super.key,
@@ -43,6 +53,9 @@ class PhotoDayCarouselEditor extends StatefulWidget {
     this.initialRotationType = 'unlock',
     this.initialRotationInterval = 60,
     this.onPickFromMemories,
+    this.forPartner = false,
+    this.alsoFeed = false,
+    this.onPickFromDevice,
   });
 
   static const int kMaxPhotos = 10;
@@ -56,6 +69,13 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
   late String _rotationType;
   late int _rotationInterval;
   bool _isSaving = false;
+  bool _picking = false;
+  bool _pickError = false;
+  bool _tooMany = false;
+  bool _addedToFeed = false;
+  final _errorKey = GlobalKey();
+
+  bool get _blocked => _picking || _isSaving;
 
   /// Последняя попытка сохранить не удалась — лист говорит об этом словами.
   bool _saveError = false;
@@ -84,15 +104,38 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
         .toList();
     _keys.addAll(List.generate(_paths.length, (_) => _newKey()));
     _hadInitialPhotos = _paths.isNotEmpty;
-    _rotationType = widget.initialRotationType;
-    _rotationInterval = widget.initialRotationInterval;
+    _rotationType = widget.initialRotationType == 'time' ? 'time' : 'unlock';
+    _rotationInterval =
+        const [15, 30, 60, 180].contains(widget.initialRotationInterval)
+        ? widget.initialRotationInterval
+        : 60;
+  }
+
+  Future<void> _pick(Future<void> Function() select) async {
+    if (_blocked) return;
+    setState(() {
+      _picking = true;
+      _pickError = false;
+      _tooMany = false;
+    });
+    try {
+      await select();
+    } catch (_) {
+      if (mounted) setState(() => _pickError = true);
+    } finally {
+      if (mounted) {
+        setState(() => _picking = false);
+        if (_pickError || _tooMany) _showError();
+      }
+    }
   }
 
   Future<void> _addFromMemories() async {
     final remaining = PhotoDayCarouselEditor.kMaxPhotos - _paths.length;
-    if (remaining <= 0 || widget.onPickFromMemories == null) return;
-    final picked = await widget.onPickFromMemories!(remaining);
-    if (picked.isEmpty || !mounted) return;
+    final pick = widget.onPickFromMemories;
+    if (remaining <= 0 || pick == null) return;
+    final picked = await pick(remaining, List.unmodifiable(_paths));
+    if (!mounted || picked.isEmpty) return;
     setState(() {
       for (final url in picked) {
         if (!_paths.contains(url) &&
@@ -104,339 +147,222 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
     });
   }
 
-  Future<void> _addPhotos() async {
-    final remaining = PhotoDayCarouselEditor.kMaxPhotos - _paths.length;
-    if (remaining <= 0) return;
+  void _pickerFailed(Object _) {
+    if (mounted) setState(() => _pickError = true);
+  }
 
-    try {
-      final List<XFile> picked =
+  Future<XFile?> _single() => safePick(
+    () => _picker.pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 85,
+      maxWidth: 1920,
+      maxHeight: 1920,
+    ),
+    onError: _pickerFailed,
+  );
+
+  Future<List<String>> _device(int remaining) async {
+    final List<XFile> picked;
+    // Лимит 1 не поддержан множественным системным выбором на Android.
+    if (remaining == 1) {
+      final one = await _single();
+      picked = [?one];
+    } else {
+      picked =
           await safePick(
             () => _picker.pickMultiImage(
+              limit: remaining,
               imageQuality: 85,
               maxWidth: 1920,
               maxHeight: 1920,
             ),
+            onError: _pickerFailed,
           ) ??
           const <XFile>[];
-      if (picked.isEmpty) return;
-
-      final taken = picked.take(remaining).toList();
-      if (taken.length == 1) {
-        // Одно фото — предлагаем кроппер
-        final croppedPath = await cropPhoto(
-          taken.first.path,
-          accentColor: widget.theme.primary,
-        );
-        if (mounted) _addPath(croppedPath ?? taken.first.path);
-      } else {
-        // Несколько фото — добавляем без обрезки
-        if (mounted) {
-          setState(() {
-            for (final x in taken) {
-              _paths.add(x.path);
-              _keys.add(_newKey());
-            }
-          });
-        }
-      }
-    } catch (_) {
-      final XFile? single = await safePick(
-        () => _picker.pickImage(
-          source: ImageSource.gallery,
-          imageQuality: 85,
-          maxWidth: 1920,
-          maxHeight: 1920,
-        ),
-      );
-      if (single == null) return;
-      final croppedPath = await cropPhoto(
-        single.path,
+    }
+    if (!mounted || picked.isEmpty) return const [];
+    if (picked.length == 1) {
+      final crop = await cropPhoto(
+        picked.single.path,
         accentColor: widget.theme.primary,
       );
-      if (mounted) _addPath(croppedPath ?? single.path);
+      // «Отмена» в редакторе означает отказ от этого кадра.
+      return [?crop];
     }
+    return picked.map((photo) => photo.path).toList();
   }
 
-  void _addPath(String path) {
+  Future<void> _addPhotos() async {
+    final remaining = PhotoDayCarouselEditor.kMaxPhotos - _paths.length;
+    if (remaining <= 0) return;
+    final paths = await (widget.onPickFromDevice ?? _device)(remaining);
+    if (!mounted || paths.isEmpty) return;
+    if (paths.length > remaining) {
+      setState(() => _tooMany = true);
+      return;
+    }
     setState(() {
-      _paths.add(path);
-      _keys.add(_newKey());
+      _paths.addAll(paths);
+      _keys.addAll(List.generate(paths.length, (_) => _newKey()));
     });
   }
 
-  void _replacePhoto(int index) async {
-    final XFile? picked = await safePick(
-      () => _picker.pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 85,
-        maxWidth: 1920,
-        maxHeight: 1920,
-      ),
-    );
-    if (picked == null) return;
-    final croppedPath = await cropPhoto(
+  Future<void> _replacePhoto(int index) async {
+    final key = _keys[index];
+    final picked = await _single();
+    if (!mounted || picked == null) return;
+    final crop = await cropPhoto(
       picked.path,
       accentColor: widget.theme.primary,
     );
-    if (mounted) {
-      setState(() {
-        _paths[index] = croppedPath ?? picked.path;
-        // Новое фото на прежнем месте — это другой снимок, и ключ ему нужен
-        // свой: иначе список покажет старую (уже кэшированную) миниатюру.
-        _keys[index] = _newKey();
-      });
-    }
+    if (!mounted || crop == null) return;
+    final current = _keys.indexOf(key);
+    if (current < 0) return;
+    setState(() {
+      _paths[current] = crop;
+      _keys[current] = _newKey();
+    });
   }
 
   void _removePhoto(int index) {
+    if (_blocked) return;
     setState(() {
       _paths.removeAt(index);
       _keys.removeAt(index);
     });
   }
 
-  void _reorder(int oldIndex, int newIndex) {
+  void _reorder(int from, int to) {
+    if (_blocked || from == to) return;
     setState(() {
-      if (newIndex > oldIndex) newIndex -= 1;
-      final item = _paths.removeAt(oldIndex);
-      _paths.insert(newIndex, item);
-      final key = _keys.removeAt(oldIndex);
-      _keys.insert(newIndex, key);
+      _paths.insert(to, _paths.removeAt(from));
+      _keys.insert(to, _keys.removeAt(from));
     });
   }
 
   Future<void> _save() async {
-    // Пустой список — это валидное действие «удалить все фото»: сохраняем его,
-    // чтобы можно было очистить выбранные фото (в т.ч. «Фото для партнёра»).
+    if (_blocked || (_paths.isEmpty && !_hadInitialPhotos)) return;
+    final route = ModalRoute.of(context);
     setState(() {
       _isSaving = true;
+      _pickError = false;
+      _tooMany = false;
       _saveError = false;
     });
     try {
       await widget.onSave(
-        paths: List<String>.from(_paths),
-        rotationType: _paths.length >= 2 ? _rotationType : 'none',
+        paths: List.unmodifiable(_paths),
+        rotationType: !widget.forPartner && _paths.length >= 2
+            ? _rotationType
+            : 'none',
         rotationInterval: _rotationInterval,
       );
-      if (mounted) Navigator.pop(context);
-    } catch (e) {
-      // Отказ уходил в один debugPrint: спиннер гас, лист оставался открытым, и
-      // человек не знал, сохранилось ли хоть что-то (жалоба 04.09.2026).
-      debugPrint('Error saving carousel: $e');
-      if (mounted) setState(() => _saveError = true);
-    } finally {
-      if (mounted) setState(() => _isSaving = false);
+      if (!mounted || route == null || !route.isActive) return;
+      if (route.isCurrent) {
+        Navigator.pop(context);
+      } else {
+        Navigator.of(context).removeRoute(route);
+      }
+    } catch (failure) {
+      if (!mounted) return;
+      setState(() {
+        _isSaving = false;
+        _saveError = true;
+        _addedToFeed = failure is PhotoBatchFailure && failure.addedToFeed;
+      });
+      _showError();
     }
+  }
+
+  void _showError() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final anchor = _errorKey.currentContext;
+      if (anchor != null) Scrollable.ensureVisible(anchor, alignment: 0.1);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final t = widget.theme;
-    final canAddMore = _paths.length < PhotoDayCarouselEditor.kMaxPhotos;
-    final hasCarousel = _paths.length >= 2;
-
-    return DraggableScrollableSheet(
-      initialChildSize: 0.78,
-      minChildSize: 0.4,
-      maxChildSize: 0.95,
-      expand: false,
-      builder: (context, scrollController) {
-        return Container(
-          decoration: BoxDecoration(
-            color: t.cardSurface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+    final l = LocaleService.current;
+    final many = _paths.length > 1;
+    final canAdd = _paths.length < PhotoDayCarouselEditor.kMaxPhotos;
+    final deleting = _paths.isEmpty && _hadInitialPhotos;
+    return PhotoSelectionSheet(
+      theme: t,
+      title: widget.forPartner ? l.selectPhotosForPartner : l.widgetPhotoTitle,
+      hint: _paths.isEmpty
+          ? l.addOneToTenPhotos
+          : many
+          ? l.photoCountCarousel(_paths.length)
+          : l.onePhotoNoCarousel,
+      details: deleting
+          ? null
+          : widget.forPartner
+          ? trKey('widgetPhotosSharedHint')
+          : widget.alsoFeed && _paths.any((path) => path.startsWith('/'))
+          ? trKey('widgetPhotosCopyHint')
+          : null,
+      error: _tooMany
+          ? trKey('widgetPhotosLimit')
+          : _pickError
+          ? trKey('widgetPhotosPickerError')
+          : _saveError
+          ? (_addedToFeed
+                ? trKey('widgetPhotosPartSaved')
+                : l.carouselSaveFailed)
+          : null,
+      errorKey: _errorKey,
+      destructive: deleting,
+      busy: _isSaving,
+      action: deleting
+          ? (widget.forPartner ? l.stopSharingPhotos : l.deletePhoto)
+          : _saveError
+          ? l.retry
+          : l.save,
+      onPressed: _blocked || (_paths.isEmpty && !_hadInitialPhotos)
+          ? null
+          : _save,
+      slivers: [
+        if (many)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+              child: _buildHint(t),
+            ),
           ),
-          child: Column(
-            children: [
-              const SizedBox(height: 10),
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: t.divider,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Row(
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverReorderableList(
+            itemCount: _paths.length,
+            onReorderItem: _reorder,
+            proxyDecorator: (child, index, animation) =>
+                _dragProxy(child, animation),
+            itemBuilder: (_, i) => _buildPhotoTile(t, i, _paths[i]),
+          ),
+        ),
+        SliverToBoxAdapter(
+          child: IgnorePointer(
+            ignoring: _blocked,
+            child: ExcludeSemantics(
+              excluding: _blocked,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+                child: Column(
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            LocaleService.current.widgetPhotoTitle,
-                            style: AppFonts.onest(
-                              size: 18,
-                              weight: 700,
-                              color: t.primary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            _paths.isEmpty
-                                ? LocaleService.current.addOneToTenPhotos
-                                : _paths.length == 1
-                                ? LocaleService.current.onePhotoNoCarousel
-                                : LocaleService.current.photoCountCarousel(
-                                    _paths.length,
-                                  ),
-                            style: AppFonts.onest(
-                              size: 12,
-                              color: t.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: t.primary.withOpacity(0.1),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        '${_paths.length}/${PhotoDayCarouselEditor.kMaxPhotos}',
-                        style: AppFonts.onest(
-                          size: 12,
-                          weight: 700,
-                          color: t.primary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-              Expanded(
-                child: ListView(
-                  controller: scrollController,
-                  padding: EdgeInsets.only(
-                    left: 20,
-                    right: 20,
-                    bottom: MediaQuery.of(context).padding.bottom + 100,
-                  ),
-                  children: [
-                    if (_paths.isNotEmpty) _buildHint(t),
-                    if (_paths.isNotEmpty) const SizedBox(height: 8),
-                    if (_paths.isNotEmpty) _buildPhotoList(t),
-                    if (canAddMore) const SizedBox(height: 8),
-                    if (canAddMore) _buildAddButton(t),
-                    if (hasCarousel) const SizedBox(height: 24),
-                    if (hasCarousel) _buildRotationSection(t),
-                    if (_paths.isNotEmpty && !hasCarousel) ...[
-                      const SizedBox(height: 16),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: t.primary.withOpacity(0.06),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: t.primary.withOpacity(0.18),
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.info_outline_rounded,
-                              size: 16,
-                              color: t.primary,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                LocaleService.current.addMorePhotosCarouselHint,
-                                style: AppFonts.onest(
-                                  size: 11,
-                                  color: t.textSecondary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                    if (canAdd) _buildAddButton(t),
+                    if (many && !widget.forPartner) ...[
+                      if (canAdd) const SizedBox(height: 20),
+                      _buildRotationSection(t),
                     ],
                   ],
                 ),
               ),
-              if (_saveError)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.error_outline_rounded,
-                        size: 16,
-                        color: Colors.red.shade400,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          LocaleService.current.carouselSaveFailed,
-                          style: AppFonts.onest(
-                            size: 12,
-                            color: Colors.red.shade400,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-                  child: SizedBox(
-                    width: double.infinity,
-                    height: 50,
-                    child: ElevatedButton(
-                      // Кнопка активна, когда есть что сохранить ИЛИ когда есть
-                      // что удалить (изначально были фото, а теперь список пуст).
-                      onPressed:
-                          (_isSaving || (_paths.isEmpty && !_hadInitialPhotos))
-                          ? null
-                          : _save,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _paths.isEmpty
-                            ? Colors.red.shade400
-                            : t.primary,
-                        foregroundColor: Colors.white,
-                        disabledBackgroundColor: t.surfaceMuted,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        elevation: 0,
-                      ),
-                      child: _isSaving
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : Text(
-                              _paths.isEmpty
-                                  ? LocaleService.current.deletePhoto
-                                  : LocaleService.current.save,
-                              style: AppFonts.onest(size: 15, weight: 700),
-                            ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
-        );
-      },
+        ),
+      ],
     );
   }
 
@@ -447,24 +373,10 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
         const SizedBox(width: 6),
         Expanded(
           child: Text(
-            LocaleService.current.dragToReorder,
-            style: AppFonts.onest(size: 11, color: t.textSecondary),
+            trKey('widgetPhotosReorder'),
+            style: AppFonts.onest(size: 13, color: t.textSecondary),
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildPhotoList(AppTheme t) {
-    return ReorderableListView(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      buildDefaultDragHandles: false,
-      onReorder: _reorder,
-      proxyDecorator: (child, index, animation) => _dragProxy(child, animation),
-      children: [
-        for (int i = 0; i < _paths.length; i++)
-          _buildPhotoTile(t, i, _paths[i]),
       ],
     );
   }
@@ -479,7 +391,9 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
     return AnimatedBuilder(
       animation: animation,
       builder: (context, _) {
-        final v = Curves.easeInOut.transform(animation.value);
+        final v = MediaQuery.disableAnimationsOf(context)
+            ? 0.0
+            : Curves.easeInOut.transform(animation.value);
         return Transform.scale(
           scale: 1 + 0.03 * v,
           child: Material(color: Colors.transparent, child: child),
@@ -489,67 +403,133 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
   }
 
   Widget _buildPhotoTile(AppTheme t, int index, String path) {
-    return Container(
-      key: ValueKey(_keys[index]),
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: t.surfaceMuted,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: t.divider),
-      ),
-      child: Row(
-        children: [
-          ReorderableDragStartListener(
-            index: index,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
-              child: Icon(
-                Icons.drag_handle_rounded,
-                size: 20,
-                color: t.textMuted,
+    final l = LocaleService.current;
+    final canMove = !_blocked && _paths.length > 1;
+    final position = index == 0 ? l.mainPhoto : l.positionNumber(index + 1);
+    final material = WidgetsLocalizations.of(context);
+    final label = Text(
+      position,
+      style: AppFonts.onest(size: 14, weight: 600, color: t.textPrimary),
+    );
+    final compact =
+        MediaQuery.textScalerOf(context).scale(14) > 20 ||
+        MediaQuery.sizeOf(context).width < 340;
+    final order = _paths.length == 1
+        ? label
+        : PopupMenuButton<int>(
+            key: ValueKey('move-$index'),
+            enabled: canMove,
+            tooltip: '${l.photoNumber(index + 1)} · ${l.dragToReorder}',
+            onSelected: (to) => _reorder(index, to),
+            itemBuilder: (_) => [
+              if (index > 1)
+                PopupMenuItem(
+                  value: 0,
+                  child: Text(material.reorderItemToStart),
+                ),
+              if (index > 0)
+                PopupMenuItem(
+                  value: index - 1,
+                  child: Text(material.reorderItemUp),
+                ),
+              if (index + 1 < _paths.length)
+                PopupMenuItem(
+                  value: index + 1,
+                  child: Text(material.reorderItemDown),
+                ),
+              if (index + 2 < _paths.length)
+                PopupMenuItem(
+                  value: _paths.length - 1,
+                  child: Text(material.reorderItemToEnd),
+                ),
+            ],
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+              child: Row(
+                mainAxisAlignment: compact
+                    ? MainAxisAlignment.center
+                    : MainAxisAlignment.start,
+                children: [
+                  Flexible(child: label),
+                  Icon(Icons.expand_more_rounded, color: t.textSecondary),
+                ],
               ),
             ),
-          ),
-          _PhotoThumb(
-            theme: t,
-            path: path,
-            onReplace: () => _replacePhoto(index),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  LocaleService.current.photoNumber(index + 1),
-                  style: AppFonts.onest(
-                    size: 13,
-                    weight: 600,
-                    color: t.textPrimary,
+          );
+    return Padding(
+      key: ValueKey(_keys[index]),
+      padding: const EdgeInsets.only(bottom: 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: t.surfaceMuted,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  if (_paths.length > 1)
+                    Semantics(
+                      label: l.photoNumber(index + 1),
+                      hint: l.dragToReorder,
+                      customSemanticsActions: !canMove
+                          ? null
+                          : {
+                              if (index > 0)
+                                CustomSemanticsAction(
+                                  label: material.reorderItemUp,
+                                ): () =>
+                                    _reorder(index, index - 1),
+                              if (index + 1 < _paths.length)
+                                CustomSemanticsAction(
+                                  label: material.reorderItemDown,
+                                ): () =>
+                                    _reorder(index, index + 1),
+                            },
+                      child: ReorderableDragStartListener(
+                        enabled: canMove,
+                        index: index,
+                        child: SizedBox.square(
+                          dimension: 48,
+                          child: Icon(
+                            Icons.drag_handle_rounded,
+                            color: t.textSecondary,
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    const SizedBox(width: 10),
+                  _PhotoThumb(
+                    theme: t,
+                    path: path,
+                    number: index + 1,
+                    onReplace: _blocked
+                        ? null
+                        : () => _pick(() => _replacePhoto(index)),
                   ),
+                  const SizedBox(width: 12),
+                  if (compact) const Spacer() else Expanded(child: order),
+                  IconButton(
+                    tooltip: '${l.delete} · ${l.photoNumber(index + 1)}',
+                    onPressed: _blocked ? null : () => _removePhoto(index),
+                    icon: Icon(
+                      Icons.delete_outline_rounded,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+              ),
+              if (compact)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
+                  child: order,
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  index == 0
-                      ? LocaleService.current.mainPhoto
-                      : LocaleService.current.positionNumber(index + 1),
-                  style: AppFonts.onest(size: 11, color: t.textMuted),
-                ),
-              ],
-            ),
+            ],
           ),
-          IconButton(
-            tooltip: LocaleService.current.delete,
-            onPressed: () => _removePhoto(index),
-            icon: Icon(
-              Icons.delete_outline_rounded,
-              size: 20,
-              color: Colors.red.shade400,
-            ),
-            visualDensity: VisualDensity.compact,
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -565,7 +545,7 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
         t,
         icon: Icons.add_photo_alternate_rounded,
         label: label,
-        onTap: _addPhotos,
+        onTap: () => _pick(_addPhotos),
       );
     }
 
@@ -579,7 +559,7 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
                 t,
                 icon: Icons.add_photo_alternate_rounded,
                 label: LocaleService.current.fromDevice,
-                onTap: _addPhotos,
+                onTap: () => _pick(_addPhotos),
               ),
             ),
             const SizedBox(width: 8),
@@ -588,7 +568,7 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
                 t,
                 icon: Icons.auto_stories_rounded,
                 label: LocaleService.current.fromFeed,
-                onTap: _addFromMemories,
+                onTap: () => _pick(_addFromMemories),
               ),
             ),
           ],
@@ -603,151 +583,106 @@ class _PhotoDayCarouselEditorState extends State<PhotoDayCarouselEditor> {
     required String label,
     required VoidCallback onTap,
   }) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: t.primary.withOpacity(0.06),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: t.primary.withOpacity(0.3), width: 1.2),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: t.primary, size: 22),
-            const SizedBox(height: 6),
-            Text(
-              label,
-              style: AppFonts.onest(size: 12, weight: 700, color: t.primary),
-              textAlign: TextAlign.center,
+    return Semantics(
+      button: true,
+      enabled: !_blocked,
+      child: InkWell(
+        onTap: _blocked ? null : onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          decoration: BoxDecoration(
+            color: t.primary.withValues(alpha: 0.06),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: t.primary.withValues(alpha: 0.3),
+              width: 1.2,
             ),
-          ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: t.primary, size: 22),
+              const SizedBox(height: 6),
+              Text(
+                label,
+                style: AppFonts.onest(
+                  size: 14,
+                  weight: 600,
+                  color: t.textPrimary,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildRotationSection(AppTheme t) {
+    final l = LocaleService.current;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          LocaleService.current.changePhotosLabel,
-          style: AppFonts.onest(size: 14, weight: 700, color: t.primary),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: _buildRadio(
-                title: LocaleService.current.onUnlockOption,
-                value: 'unlock',
-                groupValue: _rotationType,
-                onChanged: (v) => setState(() => _rotationType = v!),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _buildRadio(
-                title: LocaleService.current.byTimeOption,
-                value: 'time',
-                groupValue: _rotationType,
-                onChanged: (v) => setState(() => _rotationType = v!),
-              ),
-            ),
-          ],
-        ),
-        if (_rotationType == 'time') ...[
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            decoration: BoxDecoration(
-              color: t.surfaceMuted,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<int>(
-                value: _rotationInterval,
-                isExpanded: true,
-                items: [
-                  DropdownMenuItem(
-                    value: 15,
-                    child: Text(LocaleService.current.every15Minutes),
-                  ),
-                  DropdownMenuItem(
-                    value: 30,
-                    child: Text(LocaleService.current.every30Minutes),
-                  ),
-                  DropdownMenuItem(
-                    value: 60,
-                    child: Text(LocaleService.current.everyHourOption),
-                  ),
-                  DropdownMenuItem(
-                    value: 180,
-                    child: Text(LocaleService.current.every3HoursOption),
-                  ),
-                ],
-                onChanged: (v) {
-                  if (v != null) setState(() => _rotationInterval = v);
-                },
-              ),
-            ),
+        Semantics(
+          header: true,
+          child: Text(
+            l.changePhotosLabel,
+            style: AppFonts.onest(size: 16, weight: 700, color: t.textPrimary),
           ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildRadio({
-    required String title,
-    required String value,
-    required String groupValue,
-    required ValueChanged<String?> onChanged,
-  }) {
-    final isSelected = value == groupValue;
-    final t = widget.theme;
-    return GestureDetector(
-      onTap: () => onChanged(value),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? t.primary.withOpacity(0.1) : Colors.transparent,
-          border: Border.all(
-            color: isSelected ? t.primary : t.divider,
-            width: isSelected ? 1.5 : 1,
-          ),
-          borderRadius: BorderRadius.circular(12),
         ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              isSelected ? Icons.radio_button_checked : Icons.radio_button_off,
-              color: isSelected ? t.primary : t.textMuted,
-              size: 18,
-            ),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                title,
-                style:
-                    AppFonts.onest(
-                      size: 12,
-                      color: isSelected ? t.primary : t.textSecondary,
-                    ).copyWith(
-                      fontWeight: isSelected
-                          ? FontWeight.w600
-                          : FontWeight.w400,
+        const SizedBox(height: 4),
+        RadioGroup<String>(
+          groupValue: _rotationType,
+          onChanged: (v) {
+            if (v != null) setState(() => _rotationType = v);
+          },
+          child: Column(
+            children: [
+              for (final (option, label) in [
+                ('unlock', l.onUnlockOption),
+                ('time', l.byTimeOption),
+              ])
+                RadioListTile<String>(
+                  value: option,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    label,
+                    style: AppFonts.onest(size: 15, color: t.textPrimary),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (_rotationType == 'time')
+          DropdownButton<int>(
+            value: _rotationInterval,
+            isExpanded: true,
+            itemHeight: null,
+            items: [
+              for (final (interval, title) in [
+                (15, l.every15Minutes),
+                (30, l.every30Minutes),
+                (60, l.everyHourOption),
+                (180, l.every3HoursOption),
+              ])
+                DropdownMenuItem(
+                  value: interval,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Text(
+                      title,
+                      style: AppFonts.onest(size: 15, color: t.textPrimary),
                     ),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-      ),
+                  ),
+                ),
+            ],
+            onChanged: (v) {
+              if (v != null) setState(() => _rotationInterval = v);
+            },
+          ),
+      ],
     );
   }
 }
@@ -769,11 +704,13 @@ class _PhotoThumb extends StatefulWidget {
     required this.theme,
     required this.path,
     required this.onReplace,
+    required this.number,
   });
 
   final AppTheme theme;
   final String path;
-  final VoidCallback onReplace;
+  final VoidCallback? onReplace;
+  final int number;
 
   @override
   State<_PhotoThumb> createState() => _PhotoThumbState();
@@ -800,7 +737,7 @@ class _PhotoThumbState extends State<_PhotoThumb> {
 
   void _onTap() {
     if (!_failed) {
-      widget.onReplace();
+      widget.onReplace?.call();
       return;
     }
     setState(() {
@@ -818,18 +755,25 @@ class _PhotoThumbState extends State<_PhotoThumb> {
   @override
   Widget build(BuildContext context) {
     final t = widget.theme;
-    return GestureDetector(
-      onTap: _onTap,
-      child: Container(
-        width: 56,
-        height: 56,
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: t.surfaceMuted,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: t.primary.withOpacity(0.25)),
+    return Semantics(
+      button: true,
+      enabled: widget.onReplace != null,
+      label:
+          '${LocaleService.current.photoNumber(widget.number)} · '
+          '${_failed ? LocaleService.current.retry : LocaleService.current.changePhoto}',
+      child: GestureDetector(
+        onTap: widget.onReplace == null ? null : _onTap,
+        child: Container(
+          width: 56,
+          height: 56,
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: t.surfaceMuted,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: t.primary.withValues(alpha: 0.25)),
+          ),
+          child: _image(t),
         ),
-        child: _image(t),
       ),
     );
   }
@@ -853,8 +797,8 @@ class _PhotoThumbState extends State<_PhotoThumb> {
         // Только по ширине: с обоими размерами кадр декодируется в квадрат и
         // миниатюра сплющивается.
         memCacheWidth: 200,
-        placeholder: (_, __) => ColoredBox(color: t.surfaceMuted),
-        errorWidget: (_, __, ___) {
+        placeholder: (_, _) => ColoredBox(color: t.surfaceMuted),
+        errorWidget: (_, _, _) {
           _markFailed();
           return _mark(t, Icons.refresh_rounded);
         },
@@ -867,7 +811,7 @@ class _PhotoThumbState extends State<_PhotoThumb> {
   Widget _file(AppTheme t, String path) => Image.file(
     File(path),
     fit: BoxFit.cover,
-    errorBuilder: (_, __, ___) => _mark(t, Icons.broken_image_rounded),
+    errorBuilder: (_, _, _) => _mark(t, Icons.broken_image_rounded),
   );
 
   Widget _mark(AppTheme t, IconData icon) =>

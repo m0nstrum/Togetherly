@@ -1,24 +1,19 @@
 import 'miss_you_screen.dart'; // fork: quick tile opens without sending
 import '../fork/touch/touch_screen.dart'; // fork: PLAN 3.2
-import '../fork/ui/feedback.dart'; // fork (PLAN 2.2)
 import 'dart:async';
 import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../widgets/storage_image.dart';
-import 'package:exif/exif.dart';
 import 'package:flutter/material.dart';
 import '../widgets/common/ailment_icon.dart';
 import '../widgets/common/email_typo_prompt.dart';
 import '../widgets/common/tab_fade.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_svg/flutter_svg.dart';
-import 'package:geocoding/geocoding.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
+import '../services/photo_sender.dart';
+import '../widgets/photo_composer.dart';
 import '../utils/photo_crop.dart';
-import '../utils/photo_orientation.dart';
 import '../utils/safe_pick.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/love_prompt.dart';
@@ -60,7 +55,6 @@ import 'wishes_screen.dart';
 import '../fork/wishes/wish_reminders.dart';
 import 'invite_partner_screen.dart';
 import '../services/deep_link_service.dart';
-import '../services/media_service.dart';
 import '../services/love_test_service.dart';
 import '../services/memory_repository.dart';
 import '../services/pocketbase_service.dart';
@@ -73,7 +67,6 @@ import '../services/presence_service.dart';
 import '../services/centrifugo_service.dart';
 import '../services/sync_coordinator.dart';
 import '../services/locale_service.dart';
-import '../services/rate_limiter_service.dart';
 import '../services/hint_queue.dart';
 import '../services/ui_prefs.dart';
 import '../l10n/palette_names.dart';
@@ -85,6 +78,7 @@ import '../widgets/common/m3_loading.dart';
 import 'home/widgets/mood_picker_dialog.dart';
 import 'home/widgets/relationship_type_dialog.dart';
 import 'home/home_header.dart';
+import 'home/photo_location.dart';
 import 'home/home_action_buttons.dart';
 import 'home/home_memory_preview.dart';
 import 'home/home_bottom_nav.dart';
@@ -144,8 +138,6 @@ import '../models/avatar_frame.dart';
 import '../services/frame_gift_service.dart';
 import '../services/gifts_service.dart';
 import '../widgets/note_editor_sheet.dart';
-import '../services/pb_media_service.dart';
-import '../services/widget_anim_service.dart';
 import 'snap_capture_screen.dart';
 import '../services/offline/media_view_cache.dart';
 import '../dict_strings.dart' show trKey;
@@ -255,15 +247,11 @@ class _HomeScreenState extends State<HomeScreen> {
   AppLifecycleListener? _appLifecycleListener;
 
   // -- Memory Lane real-time --
-  final MediaService _fb = MediaService();
   final CanvasStorageService _storage = CanvasStorageService.instance;
   List<Memory> _recentMemories = [];
   StreamSubscription? _memorySub;
   StreamSubscription? _achievementSub;
 
-  // -- User location (for distance calc) --
-  double? _userLat;
-  double? _userLng;
   bool _wasPaired = false;
 
   /// Раздел подарков включён на сервере. По умолчанию выключен: если конфиг не
@@ -444,9 +432,6 @@ class _HomeScreenState extends State<HomeScreen> {
         _openConnectTabForInvite();
       }
     });
-
-    // Fetch user location for distance display
-    _fetchUserLocation();
 
     // Ежедневный бонус и разовые награды — через 4с после старта
     Future.delayed(const Duration(seconds: 4), _tryClaimStartupRewards);
@@ -1126,6 +1111,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           openGallery: () => _openMascotGallery(fromHome: true),
           sharedXp: () => _mascotService.state.xp,
+          identityChanges: _pairData,
           isCurrent: () => mounted && _pairData.pairId == group,
         ),
       ),
@@ -1672,6 +1658,14 @@ class _HomeScreenState extends State<HomeScreen> {
           theme: _t,
           userData: widget.userData,
           timerService: _timerService,
+          onMissYou: _openMissYouFromTile,
+          onWishes: _wishesEnabled ? _openWishes : null,
+          onTouch: () => ForkTouchScreen.open(
+            context,
+            groupId: _pairData.pairId,
+            myUid: PocketBaseService().userId ?? '',
+            partnerUid: _pairData.partnerUid,
+          ),
         );
       case 3:
         return _buildProfileTab();
@@ -2983,667 +2977,72 @@ class _HomeScreenState extends State<HomeScreen> {
   // =============================================
   // POST PHOTO (camera > upload > Memory Lane)
   // =============================================
-  /// Снап: удержание кнопки фото пишет ролик и отправляет его живым фото в
-  /// парный виджет — партнёр увидит его на своём рабочем столе.
-  ///
-  /// Ролик не хранится: сервер режет его на раскадровку 6×3 и удаляет исходник
-  /// (usecase/widgetanim на сервере), поэтому место занимает одна картинка на сотню
-  /// килобайт, сколько бы ни весила съёмка.
-  Future<void> _postSnap() async {
-    // Жест нашли сами — подсказка про него больше не нужна.
-    unawaited(HintQueue.instance.markSeen('snap_hold'));
-    if (!_pairData.isPaired || _pairData.pairId.isEmpty) return;
+  Future<void> _postSnap() => _takeQuickPhoto(video: true);
+  Future<void> _postPhoto() => _takeQuickPhoto(video: false);
 
-    final path = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => SnapCaptureScreen(theme: _t)),
-    );
-    if (path == null || !mounted) return;
-
-    final s = LocaleService.current;
-    final messenger = ScaffoldMessenger.of(context);
-    void say(String text) => messenger.showSnackBar(
-      SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
-    );
-
-    // Тот же лист, что у фото: куда отправить. Третьего тумблера тут нет —
-    // виджет «Фото партнёра» показывает снимок, видео ему отдать нечем.
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    final result = await _showCaptionDialog(
-      initToMemories: _widgetService.autoSendPhotoToMemory,
-      initToPairWidget: prefs.getBool('widget_sendPhotoToPairWidget') ?? true,
-      initToPartnerWidget: false,
-      partnerName: _pairData.partnerName,
-      showPartnerWidget: false,
-      heading: s.snapNew,
-    );
-    if (!mounted || result == null) return;
-    if (!result.toMemories && !result.toPairWidget) return;
-    await _widgetService.setAutoSendPhotoToMemory(result.toMemories);
-    await prefs.setBool('widget_sendPhotoToPairWidget', result.toPairWidget);
-
-    say(s.snapSending);
+  bool _usingCamera = false;
+  Future<void> _takeQuickPhoto({required bool video}) async {
+    if (_usingCamera || !_pairData.isPaired || _pairData.pairId.isEmpty) return;
+    _usingCamera = true;
     try {
-      // В ленту ролик уходит обычным воспоминанием: файл живёт в хранилище и
-      // остаётся с парой навсегда.
-      if (result.toMemories) {
-        final ext = path.split('.').last;
-        final dest =
-            'memories/${_pairData.pairId}/'
-            '${DateTime.now().millisecondsSinceEpoch}.$ext';
-        final url = await _fb.uploadFile(path, dest);
-        if (url != null) {
-          final me = PbAuthService().currentProfile();
-          await MemoryRepository().add(
-            groupId: _pairData.pairId,
-            authorName: (me?['displayName'] as String?) ?? '',
-            authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-            type: MemoryType.video,
-            videoUrl: url,
-            title: result.title,
-            caption: result.caption,
-          );
-        }
-      }
-
-      // В виджет — живым фото. Тут наоборот: сервер режет ролик на кадры и
-      // удаляет исходник, поэтому загрузка своя, а не переиспользованная.
-      if (result.toPairWidget) {
-        await WidgetAnimService.instance.clear();
-        final ref = await PbMediaService().uploadFile(
-          path,
-          uid: PocketBaseService().userId ?? '',
-          groupId: _pairData.pairId,
-          kind: 'widget_anim',
-        );
-        // Ссылка приходит как pb://media/<id>/<file> — нужен только id записи.
-        final parts = (ref ?? '').split('/');
-        final mediaId = parts.length > 3 ? parts[3] : '';
-        if (mediaId.isEmpty) throw Exception('upload failed');
-
-        final ready = await WidgetAnimService.instance.fetch(mediaId);
-        if (ready == null) throw Exception('prepare failed');
-
-        await HomeWidget.saveWidgetData<String>(
-          WidgetAnimService.keyPath,
-          ready.path,
-        );
-        await HomeWidget.saveWidgetData<String>(
-          WidgetAnimService.keyManifest,
-          ready.manifest,
-        );
-        await HomeWidget.updateWidget(name: 'LoveWidgetProvider');
-      }
-      if (mounted) say(result.toPairWidget ? s.snapSent : s.snapSavedToFeed);
-    } catch (e) {
-      debugPrint('_postSnap failed: $e');
-      if (mounted) say(s.snapFailed);
-    }
-  }
-
-  Future<void> _postPhoto() async {
-    if (!_pairData.isPaired || _pairData.pairId.isEmpty) return;
-
-    final picker = ImagePicker();
-    // Отказ в доступе к камере раньше улетал в Crashlytics как Fatal. safePick
-    // глотает сбой пикера; onError показывает подсказку про настройки.
-    final XFile? photo = await safePick(
-      () => picker.pickImage(
-        source: ImageSource.camera,
-        imageQuality: 85,
-        maxWidth: 1920,
-        maxHeight: 1920,
-      ),
-      onError: (_) {
-        if (mounted) {
-          AppSnack.error(context, LocaleService.current.cameraPermissionDenied);
-        }
-      },
-    );
-    if (photo == null || !mounted) return;
-
-    final croppedPath = await cropPhoto(photo.path, accentColor: _t.primary);
-    if (!mounted) return;
-    // Снимок лежит здесь, а не в строке: в листе подписи его можно отразить.
-    final shot = ValueNotifier<String>(croppedPath ?? photo.path);
-
-    // Геолокация запускается параллельно с диалогом — не блокирует UI.
-    // Пока пользователь вводит название/описание, координаты уже грузятся.
-    final locationFuture = _resolvePhotoLocation(shot.value);
-
-    // Диалог: название/описание + три тумблера «куда отправить».
-    // Дефолты тумблеров запоминаются (общие ключи с виджет-экраном).
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    final result = await _showCaptionDialog(
-      initToMemories: _widgetService.autoSendPhotoToMemory,
-      initToPairWidget: prefs.getBool('widget_sendPhotoToPairWidget') ?? true,
-      initToPartnerWidget:
-          prefs.getBool('widget_sendPhotoToPartnerWidget') ?? true,
-      partnerName: _pairData.partnerName,
-      photo: shot,
-    );
-    if (!mounted) return;
-    final effectivePath = shot.value;
-    // null = отмена; ничего не выбрано — выходим.
-    if (result == null) return;
-    if (!result.toMemories && !result.toPairWidget && !result.toPartnerWidget) {
-      return;
-    }
-    // Запоминаем выбор на следующий раз.
-    await _widgetService.setAutoSendPhotoToMemory(result.toMemories);
-    await prefs.setBool('widget_sendPhotoToPairWidget', result.toPairWidget);
-    await prefs.setBool(
-      'widget_sendPhotoToPartnerWidget',
-      result.toPartnerWidget,
-    );
-
-    // Лимит проверяем только если фото идёт в ленту воспоминаний.
-    if (result.toMemories) {
-      try {
-        await RateLimiterService().checkMemory();
-      } on RateLimitException catch (e) {
-        if (mounted) {
-          AppSnack.error(context, e.message);
-        }
-        return;
-      }
-    }
-
-    // К этому моменту пользователь уже потратил время на ввод названия —
-    // геолокация скорее всего уже готова; ждём максимум 3 сек.
-    final location = await locationFuture.timeout(
-      const Duration(seconds: 3),
-      onTimeout: () => (lat: null, lng: null, name: null),
-    );
-    if (!mounted) return;
-
-    // Show loading
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: Center(
-          child: Container(
-            padding: const EdgeInsets.all(32),
-            decoration: BoxDecoration(
-              color: _t.cardSurface,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                M3Loading(color: primaryLight),
-                const SizedBox(height: 16),
-                Text(
-                  LocaleService.current.posting,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: _t.textSecondary,
-                    decoration: TextDecoration.none,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-
-    try {
-      // Заливка в PocketBase
-      final ext = effectivePath.split('.').last;
-      final destination =
-          'memories/${_pairData.pairId}/${DateTime.now().millisecondsSinceEpoch}.$ext';
-      final downloadUrl = await _fb.uploadFile(effectivePath, destination);
-
-      if (downloadUrl == null) {
-        if (mounted) Navigator.of(context).pop(); // dismiss loading
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(LocaleService.current.failedUploadPhoto)),
-          );
-        }
-        return;
-      }
-
-      // 1. Лента воспоминаний.
-      Memory? createdMemory;
-      if (result.toMemories) {
-        final me = PbAuthService().currentProfile();
-        createdMemory = await MemoryRepository().add(
-          groupId: _pairData.pairId,
-          authorName: (me?['displayName'] as String?) ?? '',
-          authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-          type: MemoryType.photo,
-          imageUrl: downloadUrl,
-          title: result.title,
-          caption: result.caption,
-          locationName: location.name,
-          latitude: location.lat,
-          longitude: location.lng,
-        );
-      }
-      // add() возвращает null при тихом дропе (нет сессии/пустой groupId). Раньше
-      // мы всё равно показывали «Добавлено в ленту воспоминаний!» и начисляли
-      // награду — фото уходило в виджеты, но НЕ в воспоминания, а пользователь
-      // был уверен в обратном. Теперь отличаем реальный успех от дропа.
-      final memoryFailed = result.toMemories && createdMemory == null;
-      if (memoryFailed) {
-        unawaited(
-          Sentry.captureMessage(
-            'Instant photo: memory add returned null (не добавилось в ленту)',
-            withScope: (s) {
-              s.level = SentryLevel.error;
-              s.setExtra('isLoggedIn', PocketBaseService().isLoggedIn);
-              s.setExtra('userIdNull', PocketBaseService().userId == null);
-              s.setExtra('pairIdEmpty', _pairData.pairId.isEmpty);
-            },
-          ),
-        );
-      }
-
-      // 2. Парный виджет (моя половина).
-      if (result.toPairWidget) {
-        try {
-          await _widgetService.updatePhotoUrl(downloadUrl);
-        } catch (e) {
-          debugPrint('Failed to set pair widget photo: $e');
-        }
-      }
-
-      // 3. Виджет «Фото партнёра».
-      if (result.toPartnerWidget && _pairData.pairId.isNotEmpty) {
-        try {
-          await _widgetService.updatePhotoForPartnerUrl(downloadUrl);
-          await prefs.setString(
-            'photo_day_path_${_pairData.pairId}',
-            photo.path,
-          );
-          final hws = HomeWidgetService.instance;
-          await hws.refreshPhotoOfDay(_pairData.pairId);
-        } catch (e) {
-          debugPrint('Failed to set widget photo day: $e');
-        }
-      }
-
-      if (mounted) Navigator.of(context).pop(); // dismiss loading
-      if (mounted) {
-        final String msg;
-        if (memoryFailed) {
-          msg = LocaleService.current.memoryNotSaved;
-        } else if (result.toMemories) {
-          msg = LocaleService.current.postedToMemoryLane;
-        } else {
-          msg = LocaleService.current.photoSent;
-        }
-        (memoryFailed ? AppSnack.error : AppSnack.success)(context, msg);
-      }
-      // Награда (1 🪙 в день) — только если фото РЕАЛЬНО добавлено в ленту.
-      if (result.toMemories && !memoryFailed) _tryClaimMemoryReward();
-    } catch (e) {
-      if (mounted) Navigator.of(context).pop(); // dismiss loading
-      if (mounted) {
-        ForkNotice.error(context, e);
-      }
-    }
-  }
-
-  Future<({double? lat, double? lng, String? name})> _resolvePhotoLocation(
-    String photoPath,
-  ) async {
-    double? lat;
-    double? lng;
-    String? name;
-
-    try {
-      final bytes = await File(photoPath).readAsBytes();
-      final exifData = await readExifFromBytes(bytes);
-      final latTag = exifData['GPS GPSLatitude'];
-      final lngTag = exifData['GPS GPSLongitude'];
-      final latRef = exifData['GPS GPSLatitudeRef'];
-      final lngRef = exifData['GPS GPSLongitudeRef'];
-      if (latTag != null && lngTag != null) {
-        lat = _exifGpsToDouble(latTag.values, latRef?.printable ?? 'N');
-        lng = _exifGpsToDouble(lngTag.values, lngRef?.printable ?? 'E');
-      }
-    } catch (e) {
-      debugPrint('EXIF extraction failed: $e');
-    }
-
-    if (lat == null || lng == null) {
-      try {
-        final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-        if (serviceEnabled) {
-          LocationPermission perm = await Geolocator.checkPermission();
-          if (perm == LocationPermission.denied) {
-            perm = await Geolocator.requestPermission();
-          }
-          if (perm == LocationPermission.always ||
-              perm == LocationPermission.whileInUse) {
-            final pos = await Geolocator.getCurrentPosition(
-              locationSettings: const LocationSettings(
-                accuracy: LocationAccuracy.low,
-                timeLimit: Duration(seconds: 10),
+      await PhotoSession.run(
+        pair: _pairData,
+        mounted: () => mounted,
+        action: (session) async {
+          Future<String?> capture() async {
+            if (!mounted || !session.active()) return null;
+            if (video) {
+              unawaited(HintQueue.instance.markSeen('snap_hold'));
+              return Navigator.of(context).push<String>(
+                MaterialPageRoute(builder: (_) => SnapCaptureScreen(theme: _t)),
+              );
+            }
+            final file = await safePick(
+              () => ImagePicker().pickImage(
+                source: ImageSource.camera,
+                imageQuality: 85,
+                maxWidth: 1920,
+                maxHeight: 1920,
               ),
+              onError: (_) {
+                if (mounted && session.active()) {
+                  AppSnack.error(
+                    context,
+                    LocaleService.current.cameraPermissionDenied,
+                  );
+                }
+              },
             );
-            lat = pos.latitude;
-            lng = pos.longitude;
+            if (file == null || !mounted || !session.active()) return null;
+            return await cropPhoto(file.path, accentColor: _t.primary) ??
+                file.path;
           }
-        }
-      } catch (e) {
-        debugPrint('Geolocator fallback failed: $e');
-      }
-    }
 
-    if (lat != null && lng != null) {
-      try {
-        final placemarks = await placemarkFromCoordinates(lat, lng);
-        if (placemarks.isNotEmpty) {
-          final p = placemarks.first;
-          final parts = <String>[
-            if (p.locality != null && p.locality!.isNotEmpty) p.locality!,
-            if (p.country != null && p.country!.isNotEmpty) p.country!,
-          ];
-          if (parts.isNotEmpty) name = parts.join(', ');
-        }
-      } catch (e) {
-        debugPrint('Reverse geocode failed: $e');
-      }
-    }
-
-    return (lat: lat, lng: lng, name: name);
-  }
-
-  /// Превью снимка в листе подписи и кнопка «Отразить» под ним.
-  Widget _captionPhoto(ValueNotifier<String> photo) {
-    return ValueListenableBuilder<String>(
-      valueListenable: photo,
-      builder: (context, path, _) => Column(
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: Image.file(
-              File(path),
-              key: ValueKey(path),
-              height: 180,
-              fit: BoxFit.cover,
-              cacheHeight: 540,
-            ),
-          ),
-          const SizedBox(height: 8),
-          FilledButton.tonalIcon(
-            onPressed: () async {
-              final flipped = await flipPhotoFile(path);
-              if (flipped != null) photo.value = flipped;
-            },
-            icon: const Icon(Icons.flip_rounded),
-            label: Text(LocaleService.current.flipPhoto),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<
-    ({
-      String? title,
-      String? caption,
-      bool toMemories,
-      bool toPairWidget,
-      bool toPartnerWidget,
-    })?
-  >
-  _showCaptionDialog({
-    required bool initToMemories,
-    required bool initToPairWidget,
-    required bool initToPartnerWidget,
-    required String partnerName,
-
-    /// Ролику этот тумблер не нужен: виджет «Фото партнёра» показывает
-    /// снимок, видео ему отдать нечем.
-    bool showPartnerWidget = true,
-    String? heading,
-
-    /// Снимок с камеры. iPhone отдаёт селфи не таким, каким его видели в
-    /// кадре, а настройка «Зеркальное селфи» на чужие приложения не влияет:
-    /// кнопка «Отразить» под превью переворачивает кадр (обращение 187).
-    ValueNotifier<String>? photo,
-  }) async {
-    final titleController = TextEditingController();
-    final controller = TextEditingController();
-    return showAppSheet<
-      ({
-        String? title,
-        String? caption,
-        bool toMemories,
-        bool toPairWidget,
-        bool toPartnerWidget,
-      })
-    >(
-      context,
-      builder: (ctx) {
-        bool toMemories = initToMemories;
-        bool toPairWidget = initToPairWidget;
-        bool toPartnerWidget = initToPartnerWidget;
-        return StatefulBuilder(
-          builder: (ctx, setDlgState) {
-            final partner = partnerName.isNotEmpty
-                ? partnerName
-                : LocaleService.current.partnerFallback;
-            final nothingSelected =
-                !toMemories &&
-                !toPairWidget &&
-                !(showPartnerWidget && toPartnerWidget);
-            return SheetScaffold(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        SvgPicture.asset(
-                          'assets/icons/ic_photo.svg',
-                          width: 22,
-                          height: 22,
-                          colorFilter: ColorFilter.mode(
-                            _t.textPrimary,
-                            BlendMode.srcIn,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          heading ?? LocaleService.current.newPhoto,
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w800,
-                            color: _t.textPrimary,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    if (photo != null) ...[
-                      _captionPhoto(photo),
-                      const SizedBox(height: 16),
-                    ],
-                    // Заголовок
-                    TextField(
-                      controller: titleController,
-                      textCapitalization: TextCapitalization.sentences,
-                      maxLength: 60,
-                      decoration: InputDecoration(
-                        hintText: LocaleService.current.titleHint,
-                        hintStyle: TextStyle(color: _t.textMuted),
-                        filled: true,
-                        fillColor: _t.surfaceMuted,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide.none,
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide(color: primary, width: 1.5),
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 14,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    // Описание
-                    TextField(
-                      controller: controller,
-                      autofocus: false,
-                      maxLines: 3,
-                      maxLength: 200,
-                      textCapitalization: TextCapitalization.sentences,
-                      decoration: InputDecoration(
-                        hintText: LocaleService.current.descriptionOptionalHint,
-                        hintStyle: TextStyle(color: _t.textMuted),
-                        filled: true,
-                        fillColor: _t.surfaceMuted,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide.none,
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide(color: primary, width: 1.5),
-                        ),
-                        contentPadding: const EdgeInsets.all(16),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    // Куда отправить фото — три независимых тумблера.
-                    _captionDestRow(
-                      title: LocaleService.current.captionDestMemories,
-                      subtitle: LocaleService.current.captionDestMemoriesSub,
-                      value: toMemories,
-                      onChanged: (v) => setDlgState(() => toMemories = v),
-                    ),
-                    _captionDestRow(
-                      title: LocaleService.current.captionDestPairWidget,
-                      subtitle: LocaleService.current.captionDestPairWidgetSub(
-                        partner,
-                      ),
-                      value: toPairWidget,
-                      onChanged: (v) => setDlgState(() => toPairWidget = v),
-                    ),
-                    if (showPartnerWidget)
-                      _captionDestRow(
-                        title: LocaleService.current.captionDestPartnerWidget,
-                        subtitle: LocaleService.current
-                            .captionDestPartnerWidgetSub(partner),
-                        value: toPartnerWidget,
-                        onChanged: (v) =>
-                            setDlgState(() => toPartnerWidget = v),
-                      ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextButton(
-                            onPressed: () => Navigator.pop(ctx),
-                            child: Text(
-                              LocaleService.current.skip,
-                              style: TextStyle(
-                                color: _t.textMuted,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: ElevatedButton(
-                            onPressed: nothingSelected
-                                ? null
-                                : () {
-                                    final titleText = titleController.text
-                                        .trim();
-                                    final text = controller.text.trim();
-                                    Navigator.pop(ctx, (
-                                      title: titleText.isEmpty
-                                          ? null
-                                          : titleText,
-                                      caption: text.isEmpty ? null : text,
-                                      toMemories: toMemories,
-                                      toPairWidget: toPairWidget,
-                                      toPartnerWidget: toPartnerWidget,
-                                    ));
-                                  },
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: primary,
-                              foregroundColor: Colors.white,
-                              disabledBackgroundColor: _t.surfaceMuted,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                            ),
-                            child: Text(
-                              LocaleService.current.post,
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  /// Строка-тумблер «куда отправить фото» в диалоге публикации.
-  Widget _captionDestRow({
-    required String title,
-    required String subtitle,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: _t.textPrimary,
+          final path = await capture();
+          if (path == null || !mounted || !session.active()) return;
+          await composePhoto(
+            context,
+            session: session,
+            replace: capture,
+            changes: _pairData.manager,
+            partnerName: _pairData.partnerDisplayName,
+            widgets: _widgetService,
+            path: path,
+            video: video,
+            location: video
+                ? null
+                : (confirmedPath) => const PhotoLocationResolver().resolve(
+                    confirmedPath,
+                    toMemories: true,
+                    isCurrent: session.active,
                   ),
-                ),
-                const SizedBox(height: 1),
-                Text(
-                  subtitle,
-                  style: TextStyle(fontSize: 11, color: _t.textMuted),
-                ),
-              ],
-            ),
-          ),
-          Switch.adaptive(
-            value: value,
-            activeColor: primary,
-            onChanged: onChanged,
-          ),
-        ],
-      ),
-    );
+            onMemoryAdded: video ? null : _tryClaimMemoryReward,
+          );
+        },
+      );
+    } finally {
+      _usingCamera = false;
+    }
   }
 
   // =============================================
@@ -3886,10 +3285,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // =============================================
-  // HELPER METHODS: Location, EXIF, Time
-  // =============================================
-
   // ── Ежедневный бонус ────────────────────────────────────────────────────────
 
   /// Вызывается один раз при старте (через 4с). Надёжнее чем триггер в
@@ -3956,58 +3351,6 @@ class _HomeScreenState extends State<HomeScreen> {
       amount: amount,
       label: LocaleService.current.moodStreakRewardTitle,
     );
-  }
-
-  // ── User location ───────────────────────────────────────────────────────────
-
-  /// Fetch user location for distance calculation on photo cards.
-  /// На входе в приложение разрешение НЕ запрашиваем — только используем уже
-  /// выданное. Иначе пользователю, который отказал, диалог геолокации всплывал
-  /// бы на каждом запуске. Сам запрос остаётся в контекстных экранах (добавление
-  /// воспоминания с локацией, выбор точки на карте), где он уместен.
-  Future<void> _fetchUserLocation() async {
-    // Не трогаем GPS, если «Показывать мою геопозицию» выключено. Раньше
-    // расстояние до мест на карточках воспоминаний читало GPS при КАЖДОМ
-    // открытии главного экрана независимо от тумблера → iOS зажигал индикатор
-    // геолокации, хотя трансляция выключена (жалоба тестера). Теперь уважаем
-    // тумблер: нет трансляции — нет обращения к GPS.
-    if (!LiveLocationService.instance.sharingEnabled.value) return;
-    try {
-      final perm = await Geolocator.checkPermission();
-      if (perm == LocationPermission.always ||
-          perm == LocationPermission.whileInUse) {
-        final pos = await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.low,
-            timeLimit: Duration(seconds: 10),
-          ),
-        );
-        if (mounted) {
-          setState(() {
-            _userLat = pos.latitude;
-            _userLng = pos.longitude;
-          });
-        }
-      }
-    } catch (e) {
-      debugPrint('Failed to get user location: $e');
-    }
-  }
-
-  /// Convert EXIF GPS rational values to double degrees.
-  /// Based on the official exif package example (gps_coords.dart).
-  double _exifGpsToDouble(IfdValues values, String ref) {
-    if (values is! IfdRatios) return 0.0;
-
-    double sum = 0.0;
-    double unit = 1.0;
-    for (final v in values.ratios) {
-      sum += v.toDouble() * unit;
-      unit /= 60.0;
-    }
-
-    if (ref == 'S' || ref == 'W') sum = -sum;
-    return sum;
   }
 }
 

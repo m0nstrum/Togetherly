@@ -78,6 +78,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Crunchies'));
     await tester.pumpAndSettle();
+    expect(repo.home.care['feed'], isNull);
+    await tester.ensureVisible(find.text('Finish now'));
+    await tester.tap(find.text('Finish now'));
+    await tester.pumpAndSettle();
     expect(repo.home.care['feed'], 1);
     expect(repo.home.balance, 45);
     await tester.ensureVisible(find.text('Furnish'));

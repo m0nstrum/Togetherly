@@ -54,6 +54,7 @@ class PlatformTag {
           .update(uid, body: {_field: value});
       // update() не трогает authStore.record, а его читает currentProfile() —
       // без этого следующий запуск снова счёл бы отметку устаревшей.
+      if (svc.userId != uid) return;
       svc.pb.authStore.save(svc.pb.authStore.token, updated);
       _syncedThisRun = true;
     } catch (e) {

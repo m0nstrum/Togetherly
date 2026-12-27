@@ -11,8 +11,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:image/image.dart' as img;
+import 'package:love_app/services/live_photo.dart';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:love_app/fork/e2e/backup.dart';
 import 'package:love_app/fork/e2e/crypto.dart';
 import 'package:love_app/fork/e2e/device_link.dart';
@@ -23,12 +26,98 @@ import 'package:love_app/fork/e2e/media_proxy.dart';
 import 'package:love_app/fork/e2e/http_client.dart';
 import 'package:love_app/fork/e2e/pb_backend.dart';
 import 'package:love_app/fork/e2e/record_codec.dart';
+import 'package:love_app/fork/secure_auth_store.dart';
+import 'package:love_app/services/device_session.dart';
 import 'package:love_app/services/offline/pb_id.dart';
+import 'package:love_app/services/invite_registry.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pocketbase/pocketbase.dart';
 
 void main() {
   final env = Platform.environment;
   final base = env['SMOKE_BASE_URL'];
+
+  test(
+    'вход на устройстве переживает истечение JWT, выход отзывает ключ',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final store = await ForkSecureAuthStore.open('session', server: base!);
+      final pb = DevicePocketBase(base, store: store, onRevoked: store.clear);
+      final uid = env['SMOKE_AID']!;
+      store.save(env['SMOKE_ATOK']!, RecordModel.fromJson({'id': uid}));
+      await pb.refreshSession();
+      expect(pb.remembered, true);
+      final key = store.deviceKey;
+      // Без пригодного JWT первый запрос должен восстановить вход.
+      store.saveSession('expired', store.record, key);
+      final group = await pb.collection('groups').getOne(env['SMOKE_PAIR']!);
+      expect(group.id, env['SMOKE_PAIR']);
+      expect(store.record!.id, uid);
+      expect(store.isValid, true);
+      await pb.forget();
+      await expectLater(pb.refreshSession(), throwsA(isA<ClientException>()));
+      expect(store.token, isEmpty);
+    },
+    skip: base == null,
+  );
+
+  test('приглашение после перерыва, коллизия и замена в своей паре', () async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    final store = await ForkSecureAuthStore.open('invite', server: base!);
+    final pb = DevicePocketBase(base, store: store, onRevoked: store.clear);
+    final uid = env['SMOKE_AID']!;
+    final group = env['SMOKE_PAIR']!;
+    store.save(env['SMOKE_ATOK']!, RecordModel.fromJson({'id': uid}));
+    await pb.refreshSession();
+    final registry = InviteRegistry(pb, () => store.record?.id);
+    try {
+      final first = await registry.create(ownerUid: uid, groupId: group);
+      expect(first, hasLength(6));
+      store.saveSession('expired', store.record, store.deviceKey);
+      expect(
+        await registry.isMine(first, ownerUid: uid, groupId: group),
+        isTrue,
+      );
+      expect(store.isValid, isTrue);
+      // Вторая вставка с тем же кодом обязана попасть в уникальный индекс.
+      var tries = 0;
+      final repeat = InviteRegistry(
+        pb,
+        () => store.record?.id,
+        next: () =>
+            ++tries == 1 ? first : (first == 'HZ3456' ? 'HT3456' : 'HZ3456'),
+      );
+      final other = await repeat.create(ownerUid: uid, groupId: group);
+      expect(tries, 2);
+      expect(other, hasLength(6));
+      expect(other, isNot(first));
+      final fresh = await registry.create(
+        ownerUid: uid,
+        groupId: group,
+        oldCode: first,
+      );
+      expect(fresh, hasLength(6));
+      expect(
+        await registry.isMine(first, ownerUid: uid, groupId: group),
+        isFalse,
+      );
+      final partner = PocketBase(base)
+        ..authStore.save(env['SMOKE_BTOK']!, null);
+      final result = await partner.send<Map<String, dynamic>>(
+        '/api/invite/accept',
+        method: 'POST',
+        body: {'code': fresh},
+      );
+      expect(result['success'], isTrue);
+      expect(result['pairId'], group);
+      await registry.delete(other);
+      await registry.delete(fresh);
+    } finally {
+      await pb.forget();
+    }
+  }, skip: base == null);
 
   test(
     'две установки получают общий ключ пары через сервер; сверка эмодзи; бэкап',
@@ -198,6 +287,63 @@ void main() {
       );
       expect(part.statusCode, 206);
       expect(part.bodyBytes, photo.sublist(70000, 70010));
+      // A regular encrypted GIF in the pair widget. The other phone learns
+      // its URL from widget_data, not from a local preference on the sender.
+      final encoder = img.GifEncoder();
+      for (final red in [20, 230, 160]) {
+        encoder.addFrame(
+          img.Image(width: LivePhoto.edge, height: LivePhoto.edge)
+            ..clear(img.ColorRgb8(red, 72, 196)),
+          duration: 16,
+        );
+      }
+      final gif = encoder.finish()!;
+      final alice = chat(env['SMOKE_ATOK']!, a);
+      final upload = await alice
+          .collection('media')
+          .create(
+            body: {'uid': a.uid, 'group_id': pair, 'kind': 'widget'},
+            files: [
+              http.MultipartFile.fromBytes(
+                'file',
+                gif,
+                filename: 'private-title.gif',
+              ),
+            ],
+          );
+      final name = upload.getStringValue('file');
+      expect(name, endsWith('.gif'));
+      expect(name, isNot(contains('private-title')));
+      final ref = 'pb://media/${upload.id}/$name';
+      final widget = await alice
+          .collection('widget_data')
+          .create(
+            body: {'group_id': pair, 'user_uid': a.uid, 'photo_url': ref},
+          );
+      final rawWidget = await bobPb.collection('widget_data').getOne(widget.id);
+      expect(rawWidget.getStringValue('photo_url'), startsWith(e2eFieldPrefix));
+      final partnerWidget = await bobChat
+          .collection('widget_data')
+          .getOne(widget.id);
+      final remote = partnerWidget.getStringValue('photo_url');
+      expect(remote, ref);
+      expect(LivePhoto.isReference(remote), isTrue);
+      final link =
+          '$url/api/files/${remote.substring(5)}?token=${await bobPb.files.getToken()}';
+      final stored = await http.readBytes(Uri.parse(link));
+      expect(stored.sublist(0, 8), mediaMagic);
+      final received = await http.readBytes(Uri.parse(await proxy.wrap(link)));
+      expect(received, gif);
+      for (final android in [true, false]) {
+        final payload = await LivePhoto.forWidget(
+          bytes: received,
+          key: 'love_${pair}_partner_photo_path',
+          url: remote,
+          android: android,
+        );
+        expect(payload?.extension, android ? 'gif' : 'jpg');
+        expect(img.decodeImage(payload!.bytes)?.width, LivePhoto.edge);
+      }
       await proxy.close();
 
       // Желание и «скучаю» через маршрут сервера (S9.4).
@@ -403,6 +549,8 @@ void main() {
           ])
             m: utf8.encode(m),
           'фото': photo.sublist(1000, 1032),
+          'анимация': gif.sublist(0, 64),
+          'ссылка на виджет': utf8.encode(ref),
         };
         final leaks = <String>[];
         for (final f in Directory(dataDir).listSync(recursive: true)) {

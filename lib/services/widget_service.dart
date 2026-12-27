@@ -10,6 +10,7 @@ import '../models/mood_entry.dart';
 import 'locale_service.dart';
 import 'pair_widget_payload.dart';
 import 'media_service.dart';
+import 'photo_batch.dart';
 import 'home_widget_service.dart';
 import 'level_service.dart';
 import 'memory_repository.dart';
@@ -18,7 +19,6 @@ import 'pb_auth_service.dart';
 import 'pb_data_service.dart';
 import 'pb_realtime_service.dart';
 import 'pocketbase_service.dart';
-import 'widget_anim_service.dart';
 
 /// Сервис синхронизации виджет-данных между партнёрами — на PocketBase
 /// (миграция §3): коллекция `widget_data` (live SSE, без лимитов). Авто-отправка
@@ -88,8 +88,7 @@ class WidgetService extends ChangeNotifier {
     if (known != null) return known;
     final stored =
         await HomeWidget.getWidgetData<String>('love_widget_group_id') ?? '';
-    _containerPairId = stored;
-    return stored;
+    return _containerPairId ??= stored;
   }
 
   /// Фото на МОЕЙ половине парного виджета: только то, что я выбрал для этого
@@ -177,10 +176,11 @@ class WidgetService extends ChangeNotifier {
   /// Привязка к группе. Начинает слушать свой виджет.
   Future<void> bindToGroup(String groupId) async {
     if (groupId.isEmpty || groupId == _groupId) return;
-    // unbindFromGroup increments _bindGeneration internally, so capture
-    // the generation AFTER the call to avoid an immediate guard mismatch.
+    // A concurrent bind/unbind supersedes this one, even if it happens
+    // inside notifyListeners while the previous group is detaching.
+    final generation = _bindGeneration + 1;
     await unbindFromGroup(clearNativeWidget: false);
-    final generation = ++_bindGeneration;
+    if (_isDisposed || generation != _bindGeneration) return;
     _groupId = groupId;
     await _loadSettings();
     if (_isDisposed || generation != _bindGeneration) return;
@@ -188,8 +188,10 @@ class WidgetService extends ChangeNotifier {
     // отличит смену связи от холодного старта и оставит на виджете чужую
     // половину.
     await _rememberContainerPair();
+    if (_isDisposed || generation != _bindGeneration) return;
     // Persist groupId so the background isolate (onUpdate refresh) can find it
     await HomeWidget.saveWidgetData<String>('love_widget_group_id', groupId);
+    if (_isDisposed || generation != _bindGeneration) return;
     _listenToMyData();
     notifyListeners();
   }
@@ -229,6 +231,7 @@ class WidgetService extends ChangeNotifier {
 
   Future<void> unbindFromGroup({bool clearNativeWidget = true}) async {
     _bindGeneration++;
+    _syncNativeDebounce?.cancel();
     _mySub?.cancel();
     _mySub = null;
     for (final sub in _partnerSubs.values) {
@@ -355,7 +358,9 @@ class WidgetService extends ChangeNotifier {
     final gid = _groupId;
     if (gid.isEmpty) return;
     try {
+      final generation = _bindGeneration;
       final g = await _data.loadGroupById(gid);
+      if (generation != _bindGeneration) return;
       if (g == null || _isDisposed || _groupId != gid) return;
       final names = g.data['member_names'];
       final avatars = g.data['member_avatars'];
@@ -450,24 +455,63 @@ class WidgetService extends ChangeNotifier {
     }
   }
 
+  /// Оба назначения попадают в одну подтверждённую запись. Путь
+  /// localfile:// на другом устройстве открыть невозможно.
+  Future<bool> publishPhoto({
+    required String groupId,
+    required String uid,
+    required String url,
+    required bool toPair,
+    required bool toPartner,
+    List<String>? expectedCarousel,
+    bool Function()? stillCurrent,
+  }) async {
+    if ((!toPair && !toPartner) ||
+        !url.startsWith('pb://media/') ||
+        uid.isEmpty ||
+        uid != PocketBaseService().userId) {
+      return false;
+    }
+    final ok = await _updateField(
+      {
+        if (toPair) 'photoUrl': url,
+        if (toPartner) ...photoForPartnerFields([url]),
+      },
+      groupId: groupId,
+      expectedCarousel: toPartner ? expectedCarousel : null,
+      stillCurrent: stillCurrent,
+    );
+    return ok;
+  }
+
   /// Обновить фото
-  Future<void> updatePhoto(String localPath) async {
+  Future<bool> updatePhoto(String localPath) async {
     final groupId = _groupId;
-    if (groupId.isEmpty) return;
-    // Файл уходит в PocketBase (коллекция media), ссылка вида pb://.
     final uid = PocketBaseService().userId ?? '';
+    if (groupId.isEmpty || uid.isEmpty) return false;
+    final generation = _bindGeneration;
+    bool active() =>
+        !_isDisposed &&
+        generation == _bindGeneration &&
+        uid == PocketBaseService().userId;
     final ts = DateTime.now().millisecondsSinceEpoch;
-    final dest = 'widget/$groupId/${uid}_$ts.jpg';
-    final url = await MediaService().uploadFile(localPath, dest);
-    if (url == null || groupId != _groupId) return;
-
-    await _updateField({'photoUrl': url}, groupId: groupId);
-    // Живое фото лежит отдельными ключами и перекрывает снимок, поэтому новая
-    // фотография обязана его снять — иначе виджет остаётся с прежним видео.
-    await WidgetAnimService.instance.clear();
-
-    // Автоотправка в Memory Lane
-    if (_autoSendPhotoToMemory && groupId.isNotEmpty) {
+    final result = await MediaService().uploadFileWithReason(
+      localPath,
+      'widget/$groupId/${uid}_$ts.jpg',
+      privateStill: true,
+      active: active,
+    );
+    final url = result.ref;
+    if (url == null || !active()) return false;
+    final published = await publishPhoto(
+      groupId: groupId,
+      uid: uid,
+      url: url,
+      toPair: true,
+      toPartner: false,
+    );
+    if (!published || !active()) return false;
+    if (_autoSendPhotoToMemory) {
       try {
         final a = _memoryAuthor();
         await MemoryRepository().add(
@@ -479,17 +523,20 @@ class WidgetService extends ChangeNotifier {
           caption: LocaleService.current.widgetPhotoCaption,
           countsForDailyTask: false,
         );
-      } catch (e) {
-        debugPrint('Widget → Memory (photo) failed: $e');
+      } catch (_) {
+        debugPrint('Widget → Memory (photo) failed');
       }
     }
+    return true;
   }
 
-  /// Обновить фото по URL (уже загружено)
-  Future<void> updatePhotoUrl(String url) async {
-    await _updateField({'photoUrl': url}, groupId: _groupId);
-    await WidgetAnimService.instance.clear();
-  }
+  Future<bool> updatePhotoUrl(String url) => publishPhoto(
+    groupId: _groupId,
+    uid: PocketBaseService().userId ?? '',
+    url: url,
+    toPair: true,
+    toPartner: false,
+  );
 
   /// Фото, которым я делюсь с партнёром для partner-widget.
   /// Заменяет карусель одним фото — используется для «живого» фото с камеры.
@@ -497,13 +544,29 @@ class WidgetService extends ChangeNotifier {
     await _updateField(photoForPartnerFields([url]), groupId: _groupId);
   }
 
-  Future<void> updatePhotoForPartnerCarousel(List<String> urls) async {
-    await _updateField(photoForPartnerFields(urls), groupId: _groupId);
+  Future<bool> updatePhotoForPartnerCarousel(
+    List<String> urls, {
+    bool Function()? stillCurrent,
+    List<String>? expected,
+  }) async {
+    if (urls.length > 10 || !urls.every(PhotoBatch.remote)) return false;
+    return _updateField(
+      photoForPartnerFields(List.unmodifiable(urls)),
+      groupId: _groupId,
+      stillCurrent: stillCurrent,
+      expectedCarousel: expected,
+    );
   }
 
   /// Убрать фото, которое видит партнёр в виджете «Фото партнёра».
-  Future<void> clearPhotoForPartner() =>
-      _updateField(photoForPartnerFields(const []), groupId: _groupId);
+  Future<bool> clearPhotoForPartner({
+    bool Function()? stillCurrent,
+    List<String>? expected,
+  }) => updatePhotoForPartnerCarousel(
+    const [],
+    stillCurrent: stillCurrent,
+    expected: expected,
+  );
 
   /// Сохранить настройки сетки фото (мои фото, которые увидит партнёр)
   Future<void> updatePhotoGrid(int count, List<String> photoUrls) async {
@@ -556,7 +619,12 @@ class WidgetService extends ChangeNotifier {
   Future<void> clearStatus() => _updateField({'status': ''});
   Future<void> clearMood() => _updateField({'moodEmoji': '', 'moodLabel': ''});
   Future<void> clearMessage() => _updateField({'message': ''});
-  Future<void> clearPhoto() => _updateField(clearPairPhotoFields(_myData));
+  Future<bool> clearPhoto({bool Function()? stillCurrent, String? expected}) =>
+      _updateField(
+        clearPairPhotoFields(_myData),
+        stillCurrent: stillCurrent,
+        expectedPhoto: expected,
+      );
   Future<void> clearMusic() => _updateField({
     'musicTitle': '',
     'musicArtist': '',
@@ -581,15 +649,25 @@ class WidgetService extends ChangeNotifier {
     });
   }
 
-  Future<void> _updateField(
+  Future<bool> _updateField(
     Map<String, dynamic> fields, {
     String? groupId,
+    bool Function()? stillCurrent,
+    String? expectedPhoto,
+    List<String>? expectedCarousel,
     bool emitEvent =
         true, // legacy-параметр (FCM-триггер убран); сохранён для API
   }) async {
     final uid = PocketBaseService().userId;
     final targetGroupId = groupId ?? _groupId;
-    if (uid == null || targetGroupId.isEmpty) return;
+    final generation = _bindGeneration;
+    bool active() =>
+        !_isDisposed &&
+        generation == _bindGeneration &&
+        targetGroupId == _groupId &&
+        uid == PocketBaseService().userId &&
+        (stillCurrent?.call() ?? true);
+    if (uid == null || targetGroupId.isEmpty || !active()) return false;
 
     try {
       // Профиль кэшируется на сессию (currentProfile() и так читает кэш-rec PB,
@@ -615,14 +693,21 @@ class WidgetService extends ChangeNotifier {
       // Запись в PB widget_data (upsert по group+uid). Партнёр видит изменение
       // через свой live SSE-листенер; фоновый пуш (убитый процесс) — через
       // PbPushService по SSE-дельте (мигрирует в §5), НЕ через Firebase-триггер.
-      await _data.upsertWidget(targetGroupId, uid, {
-        'displayName': name,
-        'avatarUrl': avatar,
-        'gender': gender,
-        ...fields,
-      });
+      final accepted = await _data.upsertWidget(
+        targetGroupId,
+        uid,
+        {'displayName': name, 'avatarUrl': avatar, 'gender': gender, ...fields},
+        active: () =>
+            active() &&
+            (expectedPhoto == null || _myData?.photoUrl == expectedPhoto) &&
+            (expectedCarousel == null ||
+                listEquals(
+                  expectedCarousel,
+                  _myData?.sharedPhotos ?? const <String>[],
+                )),
+      );
 
-      if (targetGroupId != _groupId) return;
+      if (!accepted || !active()) return false;
 
       // Своя карточка догоняет запись здесь же. Синхронизация ниже собирает
       // ключи из `_myData`, а её обновляет только SSE-событие: без этой строки
@@ -639,9 +724,15 @@ class WidgetService extends ChangeNotifier {
 
       // Синхронизируем нативный виджет сразу после записи, не дожидаясь
       // SSE-листенера (Xiaomi убивает процесс слишком быстро).
-      await _syncToNativeWidget();
-    } catch (e) {
-      debugPrint('WidgetService._updateField failed: $e');
+      try {
+        if (active()) await _syncToNativeWidget();
+      } catch (_) {
+        // Позднее повторит SSE. Ответ сервера уже получен.
+      }
+      return active();
+    } catch (_) {
+      debugPrint('WidgetService._updateField failed');
+      return false;
     }
   }
 
@@ -731,6 +822,21 @@ class WidgetService extends ChangeNotifier {
   /// Синхронизирует данные в SharedPreferences для нативного виджета Android
   Future<void> _syncToNativeWidget() async {
     final bindGeneration = _bindGeneration;
+    final groupId = _groupId;
+    final owner = PocketBaseService().userId;
+    bool active() =>
+        !_isDisposed &&
+        bindGeneration == _bindGeneration &&
+        owner == PocketBaseService().userId;
+    if (!active() ||
+        groupId.isEmpty ||
+        (_myData != null && _myData!.uid != owner)) {
+      return;
+    }
+    Future<void> write(String key, String value) async {
+      if (active()) await HomeWidget.saveWidgetData<String>(key, value);
+    }
+
     try {
       // Текстовые поля обеих половин. Половину, про которую данных нет, не
       // трогаем: подписка на свои данные идёт по uid из сессии, и пока сессия не
@@ -742,20 +848,21 @@ class WidgetService extends ChangeNotifier {
 
       // Чья пара лежит в контейнере СЕЙЧАС — см. [_containerPairId].
       final previousPairId = await _rememberContainerPair();
+      if (!active()) return;
       final pairChanged =
-          _groupId.isNotEmpty &&
+          groupId.isNotEmpty &&
           previousPairId.isNotEmpty &&
-          previousPairId != _groupId;
+          previousPairId != groupId;
 
       // Привязка к паре идёт вместе с данными. `bindToGroup` пишет её один раз
       // и при той же группе выходит первой строкой, поэтому промах записи
       // оставался навсегда: имена обновлялись, а виджет рисовал «Подключите
       // партнёра» (19 таких iPhone в отчётах за 23.08.2026).
       for (final e in pairBindingPayload(
-        groupId: _groupId,
+        groupId: groupId,
         partnerUid: partner?.uid ?? '',
       ).entries) {
-        await HomeWidget.saveWidgetData<String>(e.key, e.value);
+        await write(e.key, e.value);
       }
 
       final keys = pairWidgetPayload(
@@ -770,10 +877,10 @@ class WidgetService extends ChangeNotifier {
       // не опустел на телефоне, где приложение обновилось, а контейнер по паре
       // ещё не наполнен. Разбор — в pair_widget_payload.dart.
       for (final e in keys.entries) {
-        await HomeWidget.saveWidgetData<String>(e.key, e.value);
+        await write(e.key, e.value);
       }
-      for (final e in pairWidgetKeysFor(_groupId, keys).entries) {
-        await HomeWidget.saveWidgetData<String>(e.key, e.value);
+      for (final e in pairWidgetKeysFor(groupId, keys).entries) {
+        await write(e.key, e.value);
       }
 
       // Картинки половины без данных не трогаем — как и её тексты выше.
@@ -790,12 +897,9 @@ class WidgetService extends ChangeNotifier {
       // Правило выбора — в pairPhotoOfMine/pairPhotoOfPartner (под тестами
       // test/services/pair_widget_photo_test.dart).
       Future<void> putBoth(String key, String value) async {
-        await HomeWidget.saveWidgetData<String>(key, value);
-        if (_groupId.isNotEmpty) {
-          await HomeWidget.saveWidgetData<String>(
-            pairWidgetKey(_groupId, key),
-            value,
-          );
+        await write(key, value);
+        if (groupId.isNotEmpty) {
+          await write(pairWidgetKey(groupId, key), value);
         }
       }
 
@@ -817,36 +921,29 @@ class WidgetService extends ChangeNotifier {
 
       // Указатель на пару и отметка «ключи этой пары разложены»: по ним
       // нативный виджет решает, читать ли ключи пары или старые общие.
-      if (_groupId.isNotEmpty) {
-        await HomeWidget.saveWidgetData<String>(
-          kPairWidgetLatestGroupKey,
-          _groupId,
-        );
-        await HomeWidget.saveWidgetData<String>(
-          pairWidgetReadyKey(_groupId),
-          '1',
-        );
+      if (groupId.isNotEmpty) {
+        await write(kPairWidgetLatestGroupKey, groupId);
+        await write(pairWidgetReadyKey(groupId), '1');
       }
 
       // Контейнер теперь про эту пару: следующий проход не станет стирать
       // половину, данные которой ещё едут.
-      if (_groupId.isNotEmpty) _containerPairId = _groupId;
+      if (!active()) return;
+      _containerPairId = groupId;
 
       // Подписи подсказки на пустой половине — на языке приложения.
       for (final e in kPairWidgetHintLabels.entries) {
-        await HomeWidget.saveWidgetData<String>(e.key, trKey(e.value));
+        await write(e.key, trKey(e.value));
       }
 
+      if (!active()) return;
       // ── Обновить виджет на рабочем столе (текстовые данные сразу) ──
       await HomeWidget.updateWidget(
         name: 'LoveWidgetProvider',
         androidName: 'LoveWidgetProvider',
         qualifiedAndroidName: ForkIdentity.widgetClass('LoveWidgetProvider'),
       );
-      if (_isDisposed || bindGeneration != _bindGeneration) return;
-      debugPrint(
-        'NativeWidget: synced — my=${my?.displayName}, partner=${partner?.displayName}',
-      );
+      if (!active()) return;
 
       // ── Синхронизируем виджет настроения для группы (до 4 человек) ──
       // Фильтруем текущего пользователя из partnerData, чтобы не было дублирования аватарок
@@ -865,21 +962,19 @@ class WidgetService extends ChangeNotifier {
           )
           .toList();
       await HomeWidgetService.instance.syncGroupMood(membersData);
-      if (_isDisposed || bindGeneration != _bindGeneration) return;
+      if (!active()) return;
 
       for (int i = 0; i < limitedMembers.length; i++) {
-        await HomeWidget.saveWidgetData<String>(
-          'user_${i}_avatar_url',
-          limitedMembers[i].avatarUrl,
-        );
+        await write('user_${i}_avatar_url', limitedMembers[i].avatarUrl);
       }
 
+      if (!active()) return;
       // Кэшируем эмодзи из assets → локальные файлы для нативного виджета (фоново)
       Future.wait([
         _cacheEmojiForWidget(media.myMoodEmoji, 'my_mood_emoji_path'),
         _cacheEmojiForWidget(media.partnerMoodEmoji, 'partner_mood_emoji_path'),
       ]).then((_) async {
-        if (_isDisposed || bindGeneration != _bindGeneration) return;
+        if (!active()) return;
         try {
           await HomeWidget.updateWidget(
             name: 'LoveWidgetProvider',
@@ -915,8 +1010,8 @@ class WidgetService extends ChangeNotifier {
       // заходит, она стояла пустой или со старыми снимками, сколько бы партнёр
       // их ни менял. Здесь мы уже держим свежие данные партнёра — зовём тем же
       // проходом, что и остальные картинки.
-      if (_groupId.isNotEmpty && (partner?.photoGridUrls.isNotEmpty ?? false)) {
-        unawaited(HomeWidgetService.instance.refreshPhotoGrid(_groupId));
+      if (groupId.isNotEmpty && (partner?.photoGridUrls.isNotEmpty ?? false)) {
+        unawaited(HomeWidgetService.instance.refreshPhotoGrid(groupId));
       }
 
       // PhotoDay обновляется ТОЛЬКО при изменении фото-полей (photoUrl,
@@ -1062,18 +1157,13 @@ class WidgetService extends ChangeNotifier {
   /// Сама подготовка файла живёт в [HomeWidgetService.pairEmojiPath] — она
   /// нужна и фоновому обновлению, где никакой службы нет.
   Future<void> _cacheEmojiForWidget(String? assetPath, String key) async {
+    final generation = _bindGeneration;
     final path = await HomeWidgetService.instance.pairEmojiPath(
       pairWidgetKey(_groupId, key),
       assetPath,
     );
     if (path == null) return;
-    await HomeWidget.saveWidgetData<String>(key, path);
-    if (_groupId.isNotEmpty) {
-      await HomeWidget.saveWidgetData<String>(
-        pairWidgetKey(_groupId, key),
-        path,
-      );
-    }
+    await _saveIfCurrent(generation, key, path);
   }
 
   /// Ключ виджета пишем, только если пара с тех пор не сменилась.
@@ -1088,6 +1178,7 @@ class WidgetService extends ChangeNotifier {
       return;
     }
     await HomeWidget.saveWidgetData<String>(key, value);
+    if (_isDisposed || generation != _bindGeneration) return;
     // Тот же путь к файлу — и в ключ этой пары: у каждой связи свой набор.
     if (_groupId.isNotEmpty) {
       await HomeWidget.saveWidgetData<String>(

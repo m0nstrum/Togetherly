@@ -31,131 +31,21 @@ class CatalogGlassCard extends StatelessWidget {
   }
 }
 
-class EditBadge extends StatelessWidget {
-  const EditBadge({super.key, required this.t});
-
-  final AppTheme t;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: t.primaryLight,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.edit_rounded, size: 12, color: t.primary),
-          const SizedBox(width: 4),
-          Text(
-            LocaleService.current.editBtn,
-            style: AppFonts.onest(size: 11, weight: 700, color: t.primary),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class SettingDivider extends StatelessWidget {
-  const SettingDivider({super.key, required this.t});
-
-  final AppTheme t;
-
-  @override
-  Widget build(BuildContext context) {
-    return Divider(color: t.divider, height: 8, thickness: 1);
-  }
-}
-
-class SettingToggle extends StatelessWidget {
-  const SettingToggle({
-    super.key,
-    required this.t,
-    required this.icon,
-    required this.iconColor,
-    required this.title,
-    required this.subtitle,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final AppTheme t;
-  final IconData icon;
-  final Color iconColor;
-  final String title;
-  final String subtitle;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: iconColor.withOpacity(0.1),
-              shape: BoxShape.circle,
-            ),
-            child: Icon(icon, size: 20, color: iconColor),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: AppFonts.onest(
-                    size: 13,
-                    weight: 600,
-                    color: t.textPrimary,
-                  ),
-                ),
-                Text(
-                  subtitle,
-                  style: AppFonts.onest(size: 11, color: t.textMuted),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 28,
-            child: Switch.adaptive(
-              value: value,
-              onChanged: onChanged,
-              activeColor: t.primary,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// Слот содержимого виджета: настроение, статус, сообщение, фото, музыка.
 ///
-/// Заполненный — сплошная карточка со значением, пустой — та же карточка
-/// пунктиром: сразу видно, что место свободно. Раньше все слоты были
-/// одинаковыми строками с разделителями, и «пусто» отличалось только
-/// кнопкой «+ Добавить» разной ширины.
+/// На узком экране у текста остаётся место рядом с миниатюрой и кнопкой
+/// очистки, если убрать дублирующий подпись значок.
+bool _compactSlot(BuildContext context) =>
+    MediaQuery.sizeOf(context).width < 360 ||
+    MediaQuery.textScalerOf(context).scale(14) > 18;
+
 class SlotRow extends StatelessWidget {
   const SlotRow({
     super.key,
     required this.cs,
     required this.icon,
-    required this.iconColor,
     required this.label,
     this.value,
-    this.valueColor,
     this.trailing,
     this.subtitle,
     required this.onTap,
@@ -164,10 +54,8 @@ class SlotRow extends StatelessWidget {
 
   final ColorScheme cs;
   final IconData icon;
-  final Color iconColor;
   final String label;
   final String? value;
-  final Color? valueColor;
   final Widget? trailing;
   final String? subtitle;
   final VoidCallback onTap;
@@ -176,17 +64,17 @@ class SlotRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final value = this.value;
-    final valueColor = this.valueColor;
     final trailing = this.trailing;
     final subtitle = this.subtitle;
     final onClear = this.onClear;
+    final compact = _compactSlot(context);
     final hasValue = value != null;
     final radius = BorderRadius.circular(22);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
-        color: hasValue ? cs.surfaceContainerHigh : cs.surfaceContainerLow,
+        color: hasValue ? cs.surfaceContainerHighest : cs.surfaceContainerLow,
         clipBehavior: Clip.antiAlias,
         // Форму задаёт только shape: Material не принимает его вместе с
         // borderRadius и валит сборку экрана ассертом.
@@ -202,24 +90,26 @@ class SlotRow extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
             child: Row(
               children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: hasValue
-                        ? cs.primaryContainer
-                        : cs.surfaceContainerHighest,
-                    shape: BoxShape.circle,
+                if (!compact) ...[
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: hasValue
+                          ? cs.primaryContainer
+                          : cs.surfaceContainerHighest,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      icon,
+                      size: 22,
+                      color: hasValue
+                          ? cs.onPrimaryContainer
+                          : cs.onSurfaceVariant,
+                    ),
                   ),
-                  child: Icon(
-                    icon,
-                    size: 22,
-                    color: hasValue
-                        ? cs.onPrimaryContainer
-                        : cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(width: 12),
+                  const SizedBox(width: 12),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -239,9 +129,9 @@ class SlotRow extends StatelessWidget {
                           style: AppFonts.onest(
                             size: 14.5,
                             weight: 600,
-                            color: valueColor ?? cs.onSurface,
+                            color: cs.onSurface,
                           ),
-                          maxLines: 1,
+                          maxLines: compact ? 2 : 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                       ],
@@ -266,7 +156,10 @@ class SlotRow extends StatelessWidget {
                   IconButton(
                     tooltip: ruEn('Очистить', 'Clear'),
                     onPressed: onClear,
-                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
                     icon: Icon(
                       Icons.close_rounded,
                       size: 18,
@@ -276,31 +169,10 @@ class SlotRow extends StatelessWidget {
                 ],
                 if (!hasValue) ...[
                   const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(10, 6, 12, 6),
-                    decoration: BoxDecoration(
-                      color: cs.secondaryContainer,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.add_rounded,
-                          size: 16,
-                          color: cs.onSecondaryContainer,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          LocaleService.current.addBtn,
-                          style: AppFonts.onest(
-                            size: 12.5,
-                            weight: 600,
-                            color: cs.onSecondaryContainer,
-                          ),
-                        ),
-                      ],
-                    ),
+                  Icon(
+                    Icons.add_rounded,
+                    semanticLabel: LocaleService.current.addBtn,
+                    color: cs.primary,
                   ),
                 ],
               ],
@@ -323,29 +195,25 @@ class ReadonlySlot extends StatelessWidget {
     super.key,
     required this.cs,
     required this.icon,
-    required this.iconColor,
     required this.label,
     this.value,
-    this.valueColor,
     this.trailing,
     this.onOpen,
   });
 
   final ColorScheme cs;
   final IconData icon;
-  final Color iconColor;
   final String label;
   final String? value;
-  final Color? valueColor;
   final Widget? trailing;
   final VoidCallback? onOpen;
 
   @override
   Widget build(BuildContext context) {
     final value = this.value;
-    final valueColor = this.valueColor;
     final trailing = this.trailing;
     final onOpen = this.onOpen;
+    final compact = _compactSlot(context);
     final hasValue = value != null;
     final canOpen = hasValue && onOpen != null;
     final radius = BorderRadius.circular(22);
@@ -354,22 +222,24 @@ class ReadonlySlot extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Row(
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: hasValue
-                  ? cs.primaryContainer
-                  : cs.surfaceContainerHighest,
-              shape: BoxShape.circle,
+          if (!compact) ...[
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: hasValue
+                    ? cs.primaryContainer
+                    : cs.surfaceContainerHighest,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                icon,
+                size: 22,
+                color: hasValue ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+              ),
             ),
-            child: Icon(
-              icon,
-              size: 22,
-              color: hasValue ? cs.onPrimaryContainer : cs.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(width: 12),
+            const SizedBox(width: 12),
+          ],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -389,9 +259,9 @@ class ReadonlySlot extends StatelessWidget {
                     style: AppFonts.onest(
                       size: 14.5,
                       weight: 600,
-                      color: valueColor ?? cs.onSurface,
+                      color: cs.onSurface,
                     ),
-                    maxLines: 1,
+                    maxLines: compact ? 2 : 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -420,7 +290,7 @@ class ReadonlySlot extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
-        color: hasValue ? cs.surfaceContainerHigh : cs.surfaceContainerLow,
+        color: hasValue ? cs.surfaceContainerHighest : cs.surfaceContainerLow,
         clipBehavior: Clip.antiAlias,
         // Форму задаёт только shape: Material не принимает его вместе с
         // borderRadius и валит сборку экрана ассертом.

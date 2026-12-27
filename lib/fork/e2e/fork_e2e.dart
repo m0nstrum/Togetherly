@@ -157,6 +157,7 @@ abstract final class ForkE2E {
 
   /// Выход из аккаунта.
   static Future<void> reset() async {
+    _pendingFragments.clear();
     await detach();
     _uid = '';
     _starting = null;

@@ -7,6 +7,7 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/upload_failure.dart';
 import 'pocketbase_service.dart';
+import 'shared_still.dart';
 import 'pb_media_service.dart';
 import 'offline/connectivity_service.dart';
 import 'offline/media_cache.dart';
@@ -60,35 +61,39 @@ class MediaService {
   /// «не удалось».
   Future<UploadOutcome> uploadFileWithReason(
     String path,
-    String destination,
-  ) async {
+    String destination, {
+    bool Function()? active,
+    bool privateStill = false,
+  }) async {
+    final owner = PocketBaseService().userId;
+    bool allowed() =>
+        owner == PocketBaseService().userId && (active?.call() ?? true);
+    if (!allowed()) {
+      return const UploadOutcome.failed(UploadFailure.sessionExpired);
+    }
     try {
       final file = File(path);
       if (!await file.exists()) {
-        debugPrint('uploadFile: File does not exist: $path');
+        debugPrint('uploadFile: File does not exist');
         // Выбранный файл пропал до заливки (временную папку почистила
         // система) — это не сеть и не сессия, а сбой на телефоне.
         unawaited(
           Sentry.captureMessage(
             'uploadFile: source file missing',
             level: SentryLevel.warning,
-            withScope: (s) => s.setExtra('destination', destination),
           ),
         );
         return const UploadOutcome.failed(UploadFailure.other);
       }
 
       final fileSize = await file.length();
-      debugPrint(
-        'uploadFile: Starting upload of $destination ($fileSize bytes)',
-      );
+      debugPrint('uploadFile: Starting upload ($fileSize bytes)');
       if (pickUploadSource(originalBytes: fileSize) == null) {
         // Пустой исходник: облачный ролик выбран, но не скачан на телефон.
         unawaited(
           Sentry.captureMessage(
             'uploadFile: empty source file',
             level: SentryLevel.warning,
-            withScope: (s) => s.setExtra('destination', destination),
           ),
         );
         return const UploadOutcome.failed(UploadFailure.emptyFile);
@@ -100,7 +105,16 @@ class MediaService {
       // than JPEG at equivalent visual quality. Storage path gets .webp extension.
       File fileToUpload = file;
       var uploadDestination = destination;
-      if (['jpg', 'jpeg', 'png'].contains(ext)) {
+      SharedStill? prepared;
+      if (privateStill) {
+        prepared = await prepareSharedStill(file);
+        if (prepared == null) {
+          return const UploadOutcome.failed(UploadFailure.other);
+        }
+        final stem = destination.substring(0, destination.lastIndexOf('/') + 1);
+        uploadDestination =
+            '$stem${DateTime.now().microsecondsSinceEpoch}.${prepared.extension}';
+      } else if (['jpg', 'jpeg', 'png'].contains(ext)) {
         try {
           final tempDir = await getTemporaryDirectory();
           final targetPath =
@@ -145,9 +159,7 @@ class MediaService {
             }
           }
         } catch (e) {
-          debugPrint(
-            'uploadFile: WebP conversion failed, uploading original: $e',
-          );
+          debugPrint('uploadFile: WebP conversion failed, uploading original');
         }
       }
 
@@ -160,7 +172,9 @@ class MediaService {
       //
       // DefaultQuality даёт 720p: минута видео весит около 30 МБ вместо 90.
       File? compressedTempFile;
-      if (!kIsWeb && ['mp4', 'mov', 'avi', 'mkv'].contains(ext)) {
+      if (!privateStill &&
+          !kIsWeb &&
+          ['mp4', 'mov', 'avi', 'mkv'].contains(ext)) {
         _beginCompressProgress();
         try {
           // Таймаут обязателен: VideoCompress на части устройств/кодеков виснет
@@ -207,25 +221,22 @@ class MediaService {
                 Sentry.captureMessage(
                   'uploadFile: video compress returned empty file',
                   level: SentryLevel.warning,
-                  withScope: (s) => s.setExtra('original_bytes', fileSize),
+                  withScope: (s) =>
+                      s.setContexts('media', {'original_bytes': fileSize}),
                 ),
               );
             }
           }
         } catch (e) {
           debugPrint(
-            'uploadFile: Video compression failed, uploading original: $e',
+            'uploadFile: Video compression failed, uploading original',
           );
           // Фиксируем в Crashlytics: сжатие зависло/упало — частая причина жалоб
           // «своё видео не добавляется». Non-fatal, дальше грузим оригинал.
           unawaited(
-            Sentry.captureException(
-              e,
+            Sentry.captureMessage(
+              'Video compression failed',
               withScope: (s) {
-                s.setExtra(
-                  'reason',
-                  'video compress failed → uploading original',
-                );
                 s.level = SentryLevel.warning;
               },
             ),
@@ -241,7 +252,7 @@ class MediaService {
       // Медиа в PocketBase (коллекция `media`) — грузим уже сжатые байты,
       // возвращаем `pb://`-ссылку. Путь uploadDestination = `<kind>/<groupId>/<file>`
       // → из него берём имя файла, kind и group_id.
-      final bytes = await fileToUpload.readAsBytes();
+      final bytes = prepared?.bytes ?? await fileToUpload.readAsBytes();
       if (bytes.isEmpty) {
         // Файл опустел между проверкой и чтением — заливать нечего.
         compressedTempFile?.delete().ignore();
@@ -260,6 +271,10 @@ class MediaService {
       // сжатый файл локально и возвращаем localfile://. Реальную заливку и
       // подмену ссылки на pb:// сделает MediaCache.flushPending при появлении
       // сети. Прочие kind (avatars/mascots/canvas) офлайн не откладываем.
+      if (!allowed()) {
+        compressedTempFile?.delete().ignore();
+        return const UploadOutcome.failed(UploadFailure.sessionExpired);
+      }
       final deferrable = kind == 'memories' || kind == 'music';
       if (deferrable && !ConnectivityService.instance.isOnline) {
         final localRef = await MediaCache.instance.stash(
@@ -267,9 +282,9 @@ class MediaService {
           filename,
           kind: kind,
           groupId: groupId,
+          stillCurrent: allowed,
         );
         compressedTempFile?.delete().ignore();
-        debugPrint('uploadFile → офлайн, отложено: $localRef');
         // Отложить не вышло — сети нет, значит и причина в сети.
         return localRef == null
             ? const UploadOutcome.failed(UploadFailure.network)
@@ -278,31 +293,28 @@ class MediaService {
       final outcome = await PbMediaService().uploadBytesWithReason(
         bytes,
         filename,
-        uid: PocketBaseService().userId,
+        uid: owner,
         groupId: groupId,
         kind: kind,
+        active: allowed,
       );
       compressedTempFile?.delete().ignore();
-      debugPrint('uploadFile → PocketBase: ${outcome.ref ?? outcome.failure}');
       return outcome;
-    } catch (e, st) {
+    } catch (e) {
       // Сюда доходит только своё: чтение файла, склад офлайн-медиа, сжатие
       // вне своих try. Отказ сервера PbMediaService разбирает и шлёт сам.
-      debugPrint('uploadFile failed: $e');
+      debugPrint('uploadFile failed');
       final failure = classifyUploadError(
         e,
         loggedIn: PocketBaseService().isLoggedIn,
       );
       if (uploadErrorWorthReporting(e)) {
         unawaited(
-          Sentry.captureException(
-            e,
-            stackTrace: st,
+          Sentry.captureMessage(
+            'Media upload failed',
             withScope: (s) {
               s.level = SentryLevel.warning;
-              s.setExtra('reason', 'MediaService.uploadFile failed');
-              s.setExtra('destination', destination);
-              s.setExtra('failure', failure.name);
+              s.setContexts('media', {'failure': failure.name});
             },
           ),
         );

@@ -80,44 +80,157 @@ abstract final class ForkCrashReports {
     return scrubEvent(event);
   }
 
-  /// Контексты, которые нужны для разбора краша и не описывают человека.
-  static const Set<String> _keptContexts = {
-    'device',
-    'os',
-    'app',
-    'runtime',
-    'culture',
-    'flutter_context',
-  };
-
+  /// Событие по списку разрешённых полей. Даже стандартный контекст
+  /// устройства может включать имя, а приложения — пути открытых экранов.
   @visibleForTesting
   static SentryEvent scrubEvent(SentryEvent e) {
-    final contexts = Contexts();
-    for (final entry in e.contexts.entries) {
-      if (_keptContexts.contains(entry.key)) contexts[entry.key] = entry.value;
-    }
-    e
-      ..user = null
-      ..request = null
-      ..serverName = null
-      ..contexts = contexts
-      ..extra = null
-      ..breadcrumbs = e.breadcrumbs
+    final device = e.contexts['device'];
+    final app = e.contexts['app'];
+    final os = e.contexts['os'];
+    final runtimes = e.contexts['runtimes'];
+    final context = Contexts(
+      device: device is SentryDevice
+          ? SentryDevice(
+              family: device.family,
+              model: device.model,
+              arch: device.arch,
+              orientation: device.orientation,
+              lowMemory: device.lowMemory,
+              screenWidthPixels: device.screenWidthPixels,
+              screenHeightPixels: device.screenHeightPixels,
+              screenDensity: device.screenDensity,
+              simulator: device.simulator,
+            )
+          : null,
+      app: app is SentryApp
+          ? SentryApp(
+              version: app.version,
+              build: app.build,
+              inForeground: app.inForeground,
+              textScale: app.textScale,
+            )
+          : null,
+      operatingSystem: os is SentryOperatingSystem
+          ? SentryOperatingSystem(
+              name: os.name,
+              version: os.version,
+              build: os.build,
+            )
+          : null,
+      runtimes: runtimes is List
+          ? [
+              for (final runtime in runtimes.whereType<SentryRuntime>())
+                SentryRuntime(
+                  name: runtime.name,
+                  version: runtime.version,
+                  compiler: runtime.compiler,
+                ),
+            ]
+          : null,
+    );
+    final msg = e.message;
+    final debug = e.debugMeta;
+    return SentryEvent(
+      eventId: e.eventId,
+      timestamp: e.timestamp,
+      sdk: e.sdk,
+      release: e.release,
+      level: e.level,
+      platform: e.platform,
+      dist: e.dist,
+      environment: e.environment,
+      contexts: context,
+      breadcrumbs: e.breadcrumbs
           ?.map(scrubBreadcrumb)
           .whereType<Breadcrumb>()
-          .toList();
-    final msg = e.message;
-    if (msg != null) {
-      e.message = SentryMessage(
-        scrubText(msg.formatted),
-        template: msg.template == null ? null : scrubText(msg.template!),
-      );
+          .toList(),
+      message: msg == null ? null : SentryMessage(scrubText(msg.formatted)),
+      exceptions: e.exceptions?.map(_exception).toList(),
+      threads: e.threads
+          ?.map(
+            (t) => SentryThread(
+              id: t.id,
+              current: t.current,
+              crashed: t.crashed,
+              stacktrace: _trace(t.stacktrace),
+            ),
+          )
+          .toList(),
+      debugMeta: debug == null
+          ? null
+          : DebugMeta(
+              images: [
+                for (final image in debug.images)
+                  DebugImage(
+                    type: image.type,
+                    uuid: image.uuid,
+                    debugId: image.debugId,
+                    codeId: image.codeId,
+                    arch: image.arch,
+                    imageAddr: image.imageAddr,
+                    imageVmAddr: image.imageVmAddr,
+                    imageSize: image.imageSize,
+                  ),
+              ],
+            ),
+    );
+  }
+
+  static SentryException _exception(SentryException ex) {
+    final mechanism = ex.mechanism;
+    final type = ex.type;
+    // Даже исключение без адреса может содержать целиком текст ответа,
+    // строку редактора или аргумент из записи. Для группировки нужны тип и стек.
+    return SentryException(
+      type: type == null ? null : scrubText(type),
+      value: null,
+      threadId: ex.threadId,
+      stackTrace: _trace(ex.stackTrace),
+      mechanism: mechanism == null
+          ? null
+          : Mechanism(
+              type: scrubText(mechanism.type),
+              handled: mechanism.handled,
+              synthetic: mechanism.synthetic,
+            ),
+    );
+  }
+
+  /// Адрес и строка помогают найти место ошибки. Локальные переменные,
+  /// содержимое строки и путь на устройстве для этого не нужны.
+  static SentryStackTrace? _trace(SentryStackTrace? trace) {
+    if (trace == null) return null;
+    return SentryStackTrace(
+      frames: [
+        for (final frame in trace.frames)
+          SentryStackFrame(
+            fileName: _fileName(frame.fileName),
+            function: frame.function == null
+                ? null
+                : scrubText(frame.function!),
+            module: frame.module == null ? null : scrubText(frame.module!),
+            lineNo: frame.lineNo,
+            colNo: frame.colNo,
+            inApp: frame.inApp,
+            native: frame.native,
+            platform: frame.platform,
+            imageAddr: frame.imageAddr,
+            symbolAddr: frame.symbolAddr,
+            instructionAddr: frame.instructionAddr,
+            stackStart: frame.stackStart,
+          ),
+      ],
+    );
+  }
+
+  static String? _fileName(String? value) {
+    if (value == null || value.contains('?') || value.contains('#')) {
+      return null;
     }
-    for (final ex in e.exceptions ?? const <SentryException>[]) {
-      final v = ex.value;
-      if (v != null) ex.value = scrubText(v);
-    }
-    return e;
+    final name = value.split(RegExp(r'[/\\]')).last;
+    return RegExp(r'^[\w.-]+\.(dart|kt|swift|java|cpp|cc|m|h)$').hasMatch(name)
+        ? name
+        : null;
   }
 
   /// Оставляет от breadcrumb только тип, категорию и время: в сообщениях и
@@ -126,18 +239,30 @@ abstract final class ForkCrashReports {
   static Breadcrumb? scrubBreadcrumb(Breadcrumb? b) {
     if (b == null) return null;
     return Breadcrumb(
-      type: b.type,
-      category: b.category,
+      type: b.type == null ? null : scrubText(b.type!),
+      category: b.category == null ? null : scrubText(b.category!),
       level: b.level,
       timestamp: b.timestamp,
     );
   }
 
-  static final RegExp _token = RegExp(
-    r'((?:token|auth|key|code|password|secret)=)[^&\s"]+',
+  static final _privateField = RegExp(
+    r'''(?:^|[\s{,?&;#\["'])(?:password(?:confirm)?|oldpassword|newpassword|device[_-]?key|secret|pin|identity|auth(?:orization)?|invite[_-]?code|(?:access[_-]?|refresh[_-]?)?token|cookie|set-cookie|key|code)["']?\s*[:=]''',
     caseSensitive: false,
   );
-  static final RegExp _bearer = RegExp(r'(Bearer\s+)[A-Za-z0-9._\-]+');
+  static final _privateLink = RegExp(
+    r'(?:/(?:api/)?(?:invite|invite[-_]codes|auth/device)(?:[/?#\s]|$)|(?:pb|localfile|file)://|/(?:private/var|storage/emulated|data/user|data/data|Users)/|\bClientException\b)',
+    caseSensitive: false,
+  );
+  static final _encoded = RegExp(r'%([0-9a-fA-F]{2})');
+  static final _hasToken = RegExp(
+    r'(?:\btoken|access[_-]?token|refresh[_-]?token)=',
+    caseSensitive: false,
+  );
+  static final _bearer = RegExp(
+    r'(Bearer\s+)[A-Za-z0-9._~+\-/]+=*',
+    caseSensitive: false,
+  );
   static final RegExp _jwt = RegExp(
     r'eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+',
   );
@@ -146,12 +271,33 @@ abstract final class ForkCrashReports {
   static final RegExp _coord = RegExp(r'-?\d{1,3}\.\d{4,}');
 
   @visibleForTesting
-  static String scrubText(String s) => s
-      .replaceAllMapped(_token, (m) => '${m[1]}[redacted]')
-      .replaceAllMapped(_bearer, (m) => '${m[1]}[redacted]')
-      .replaceAll(_jwt, '[jwt]')
-      .replaceAll(_email, '[email]')
-      .replaceAll(_coord, '[num]');
+  static String scrubText(String s) {
+    if (s.length > 8192) return '[long message]';
+    // Не пытаемся угадать границу пароля или расшифрованного ответа
+    // по пробелу. Для ссылки, заголовка или карты скрываем её целиком.
+    var inspect = s;
+    for (var n = 0; n < 2 && inspect.contains('%'); n++) {
+      inspect = inspect.replaceAllMapped(
+        _encoded,
+        (m) => String.fromCharCode(int.parse(m[1]!, radix: 16)),
+      );
+    }
+    if (_privateField.hasMatch(inspect) || _privateLink.hasMatch(inspect)) {
+      return _hasToken.hasMatch(inspect) ? 'token=[redacted]' : '[redacted]';
+    }
+    if (inspect != s &&
+        (_bearer.hasMatch(inspect) ||
+            _jwt.hasMatch(inspect) ||
+            _email.hasMatch(inspect) ||
+            _coord.hasMatch(inspect))) {
+      return '[redacted]';
+    }
+    return s
+        .replaceAllMapped(_bearer, (m) => '${m[1]}[redacted]')
+        .replaceAll(_jwt, '[jwt]')
+        .replaceAll(_email, '[email]')
+        .replaceAll(_coord, '[num]');
+  }
 
   /// Спрашивает согласие один раз. Звать после первого кадра.
   static Future<void> askOnceIfNeeded(
