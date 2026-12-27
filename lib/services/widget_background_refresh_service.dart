@@ -111,7 +111,7 @@ void widgetRefreshDispatcher() {
       await HomeWidget.setAppGroupId('group.com.togetherly.love');
 
       // Восстанавливаем PB-сессию с диска (widget_data protected — нужен токен).
-      await PocketBaseService().init();
+      await PocketBaseService().init(background: true);
       final myUid = PocketBaseService().userId ?? '';
       if (myUid.isEmpty) return true; // не залогинен — тихо выходим
 

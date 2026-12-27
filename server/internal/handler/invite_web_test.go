@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -31,7 +32,11 @@ func TestInviteWeb(t *testing.T) {
 	c.Set("owner_uid", "webowner0000001")
 	require.NoError(t, app.Save(c))
 
-	code, body := testutil.Do(t, app, http.MethodGet, "/invite/hq792s", "", "")
+	rec := httptest.NewRecorder()
+	testutil.Router(t, app).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/invite/hq792s", nil))
+	assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
+	code, body := rec.Code, rec.Body.String()
 	require.Equal(t, http.StatusOK, code)
 	assert.Contains(t, body, "Аняscript зовёт вас в Tethered", "имя без разметки")
 	assert.NotContains(t, body, "<script>alert")

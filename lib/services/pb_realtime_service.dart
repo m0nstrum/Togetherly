@@ -64,7 +64,7 @@ class PbRealtimeService {
   /// подписку откладываем до следующей попытки ([_noSession]).
   bool get _liveSession {
     try {
-      return _pb.authStore.isValid;
+      return PocketBaseService().isLoggedIn;
     } catch (_) {
       return false; // тихо: клиент PocketBase ещё не поднят — сессии нет
     }

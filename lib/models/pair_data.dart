@@ -86,7 +86,10 @@ class PairData extends ChangeNotifier {
   /// Прямой deep link без веб-хоста: партнёр сканирует QR камерой → сразу в
   /// приложение (App Links-верификация не нужна, работает офлайн от Firebase).
   /// Прямой deep link без веб-хоста (для QR). Пустой код — пустая строка.
-  String get inviteDeepLink => ForkIdentity.inviteDeepLink(inviteCode);
+  String get inviteDeepLink => ForkIdentity.inviteDeepLink(
+    inviteCode,
+    fragment: ForkE2E.inviteFragment(inviteCode),
+  );
 
   // ── Multi-member getters ──
   List<GroupMember> get members => _active?.members ?? [];

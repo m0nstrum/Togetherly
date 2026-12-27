@@ -62,9 +62,15 @@ class WidgetData {
   /// Одиночное поле считается за фото, когда карусель пуста: так живут пары,
   /// отправившие одно фото, и виджет его показывает. Через `urls.length ??`
   /// считать нельзя — список не бывает null, и одиночное поле терялось.
-  int get sharedPhotoCount => photoForPartnerUrls.isNotEmpty
-      ? photoForPartnerUrls.length
-      : ((photoForPartnerUrl?.isNotEmpty ?? false) ? 1 : 0);
+  int get sharedPhotoCount => sharedPhotos.length;
+
+  List<String> get sharedPhotos {
+    if (photoForPartnerUrls.isNotEmpty) {
+      return List.unmodifiable(photoForPartnerUrls);
+    }
+    final single = photoForPartnerUrl;
+    return single == null || single.isEmpty ? const [] : [single];
+  }
 
   /// Есть ли хоть какой-то контент
   bool get isEmpty =>

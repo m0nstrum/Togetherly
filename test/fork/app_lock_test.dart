@@ -68,6 +68,159 @@ void main() {
     },
   );
 
+  testWidgets(
+    'a slow preference read never announces a lock or shows private data',
+    (tester) async {
+      final preference = Completer<bool>();
+      final waiting = ForkAppLock(
+        platform: device,
+        read: () => preference.future,
+        write: (_) async {},
+      );
+      addTearDown(waiting.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ForkAppLockGate(
+            controller: waiting,
+            child: const Scaffold(body: Text('private route')),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('private route'), findsNothing);
+      expect(find.text('Tethered is locked'), findsNothing);
+      expect(find.byType(FilledButton), findsNothing);
+      preference.complete(false);
+      await tester.pumpAndSettle();
+      expect(find.text('private route'), findsOneWidget);
+      expect(device.prompts, 0);
+    },
+  );
+
+  test('a broken timer preference cannot strand the user', () async {
+    for (final enabled in [false, true]) {
+      final broken = ForkAppLock(
+        platform: device,
+        read: () async => enabled,
+        write: (_) async {},
+        readGrace: () async => throw StateError('bad timer'),
+      );
+      addTearDown(broken.dispose);
+      await broken.load();
+      expect(broken.ready, isTrue);
+      expect(broken.blocked, enabled);
+      expect(broken.grace, Duration.zero);
+    }
+    expect(device.prompts, 0);
+  });
+
+  test(
+    'one successful PIN for a longer timer, including Android activity changes',
+    () async {
+      await lock.load();
+      await lock.setEnabled(true, 'enable');
+      final initial = device.prompts;
+      for (final resumeFirst in [true, false]) {
+        final pin = device.challenge = Completer<bool>();
+        final action = lock.setGrace(const Duration(minutes: 10), 'timer');
+        await pumpEventQueue();
+        lock.inactive();
+        lock.background();
+        if (resumeFirst) lock.resumed();
+        expect(lock.blocked, isTrue);
+        pin.complete(true);
+        expect(await action, isTrue);
+        if (!resumeFirst) {
+          expect(lock.blocked, isTrue, reason: 'protected while still hidden');
+          lock.resumed();
+        }
+        expect(lock.blocked, isFalse);
+        await lock.setGrace(Duration.zero, 'timer');
+      }
+      expect(device.prompts, initial + 2);
+      lock.background();
+      lock.resumed();
+      expect(lock.blocked, isTrue);
+    },
+  );
+
+  test(
+    'cancelled PIN does not lengthen the timer or unlock a hidden app',
+    () async {
+      await lock.load();
+      await lock.setEnabled(true, 'enable');
+      final pin = device.challenge = Completer<bool>();
+      final action = lock.setGrace(const Duration(hours: 1), 'timer');
+      await pumpEventQueue();
+      lock.background();
+      pin.complete(false);
+      expect(await action, isFalse);
+      lock.resumed();
+      expect(lock.blocked, isTrue);
+      expect(lock.grace, Duration.zero);
+    },
+  );
+
+  test(
+    'a new trip to background during the preference write still counts',
+    () async {
+      final saving = Completer<void>();
+      final changing = ForkAppLock(
+        platform: device,
+        read: () async => true,
+        write: (_) async {},
+        writeGrace: (_) => saving.future,
+      );
+      addTearDown(changing.dispose);
+      await changing.load();
+      await changing.unlock('start');
+      final action = changing.setGrace(const Duration(hours: 1), 'timer');
+      await pumpEventQueue();
+      changing.background();
+      changing.resumed();
+      saving.complete();
+      expect(await action, isTrue);
+      expect(changing.blocked, isTrue);
+    },
+  );
+
+  testWidgets('the delay picker scrolls in compact landscape with large text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(640, 320);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await lock.load();
+    await lock.setEnabled(true, 'enable');
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(1.6)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: ForkAppLockSettings(controller: lock),
+          ),
+        ),
+      ),
+    );
+    final timer = find.text(graceLabel(Duration.zero));
+    await tester.ensureVisible(timer);
+    await tester.pumpAndSettle();
+    await tester.tap(timer);
+    await tester.pumpAndSettle();
+    final last = find.text(graceLabel(const Duration(hours: 1)));
+    await tester.ensureVisible(last);
+    await tester.pumpAndSettle();
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(lock.grace, const Duration(hours: 1));
+    expect(device.prompts, 2);
+  });
+
   test('cancel or missing device PIN cannot enable protection', () async {
     await lock.load();
     device.success = false;
@@ -262,6 +415,8 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       expect(find.text('private route and dialog'), findsNothing);
+      expect(find.text('Tethered is locked'), findsNothing);
+      expect(find.byType(FilledButton), findsNothing);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();

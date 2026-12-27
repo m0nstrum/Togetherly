@@ -42,6 +42,15 @@ void main() {
     expect(photosFromMemories([capsule], now: now), isEmpty);
   });
 
+  test('одна ссылка занимает только одну плитку при выборе', () {
+    final out = photosFromMemories([
+      _photo('1', url: 'a', urls: ['b', 'b'], caption: 'Первая'),
+      _photo('2', url: 'b', urls: ['a', 'c'], caption: 'Вторая'),
+    ]);
+    expect(out.map((p) => p.url), ['a', 'b', 'c']);
+    expect(out[1].caption, 'Первая');
+  });
+
   test('берём и обложку, и остальные кадры записи', () {
     final out = photosFromMemories([
       _photo('1', url: 'a.jpg', urls: ['a.jpg', 'b.jpg'], caption: 'Прогулка'),

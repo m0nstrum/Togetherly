@@ -39,6 +39,13 @@ class _FakePair extends PairData {
   /// `null` — сервер промолчал.
   final List<String?> _answers;
 
+  final accepts = <String>[];
+  @override
+  Future<bool> acceptCode(String code) async {
+    accepts.add(code);
+    return false;
+  }
+
   int ensureCalls = 0;
   int regenerateCalls = 0;
 
@@ -113,6 +120,29 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+  }
+
+  for (final input in {
+    'tethered://invite/AB23XY#s=local_sample&f=local_id': 'AB23XY',
+    'wait-2345': 'WAIT2345',
+  }.entries) {
+    testWidgets('в запрос попадает только код длиной ${input.value.length}', (
+      tester,
+    ) async {
+      final pair = _FakePair(code: 'ZZ3322', confirmed: true);
+      await open(tester, pair);
+      final enter = find.text(s().haveCode);
+      await tester.ensureVisible(enter);
+      await tester.tap(enter);
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField);
+      await tester.enterText(field, input.key);
+      await tester.pump();
+      expect(tester.widget<TextField>(field).controller!.text, input.value);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(pair.accepts, [input.value]);
+    });
   }
 
   testWidgets('код из памяти телефона сверяется с сервером и появляется', (

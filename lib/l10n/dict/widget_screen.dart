@@ -1802,4 +1802,95 @@ const Map<String, Map<String, String>> widgetScreenStrings = {
     'de':
         'Fotos, die {name} in den Tagesaufgaben teilt, erscheinen auch im Widget',
   },
+  'widgetPhotosPairChanged': {
+    'ru': 'Связь изменилась. Откройте виджет заново, чтобы выбрать фото.',
+    'en': 'Your connection changed. Reopen the widget to select photos.',
+    'pt': 'A ligação mudou. Abra o widget de novo para escolher fotos.',
+    'it': 'La connessione è cambiata. Riapri il widget per scegliere le foto.',
+    'es': 'La conexión ha cambiado. Abre otra vez el widget para elegir fotos.',
+    'fr': 'Le lien a changé. Rouvrez le widget pour choisir des photos.',
+    'de':
+        'Die Verbindung hat sich geändert. Öffne das Widget erneut, um Fotos auszuwählen.',
+  },
+  'widgetPhotosPending': {
+    'ru': 'Снимки с этого устройства появятся здесь после синхронизации ленты.',
+    'en': 'Photos from this device will appear here after the feed syncs.',
+    'pt':
+        'As fotos deste dispositivo aparecerão aqui após a sincronização do feed.',
+    'it':
+        'Le foto di questo dispositivo appariranno qui dopo la sincronizzazione del feed.',
+    'es':
+        'Las fotos de este dispositivo aparecerán aquí cuando se sincronice el historial.',
+    'fr':
+        'Les photos de cet appareil apparaîtront ici après la synchronisation du fil.',
+    'de':
+        'Fotos von diesem Gerät erscheinen hier, sobald der Feed synchronisiert ist.',
+  },
+  'widgetPhotosPickerError': {
+    'ru':
+        'Не удалось открыть фото. Проверьте доступ к галерее и попробуйте ещё раз.',
+    'en': 'Couldn’t open photos. Check gallery access and try again.',
+    'pt':
+        'Não foi possível abrir as fotos. Verifique o acesso à galeria e tente novamente.',
+    'it':
+        'Impossibile aprire le foto. Controlla l’accesso alla galleria e riprova.',
+    'es':
+        'No se han podido abrir las fotos. Comprueba el acceso a la galería e inténtalo de nuevo.',
+    'fr':
+        'Impossible d’ouvrir les photos. Vérifiez l’accès à la galerie et réessayez.',
+    'de':
+        'Fotos konnten nicht geöffnet werden. Prüfe den Galeriezugriff und versuche es erneut.',
+  },
+  'widgetPhotosSharedHint': {
+    'ru': 'Подборка появится в виджете партнёра',
+    'en': 'These photos will appear in your partner’s widget',
+    'pt': 'As fotos aparecerão no widget da outra pessoa',
+    'it': 'Le foto appariranno nel widget del partner',
+    'es': 'Las fotos aparecerán en el widget de tu pareja',
+    'fr': 'Ces photos apparaîtront dans le widget de votre partenaire',
+    'de': 'Die Fotos erscheinen im Widget deines Partners',
+  },
+  'widgetPhotosCopyHint': {
+    'ru': 'Новые фото с устройства попадут и в общую ленту',
+    'en': 'New photos from this device will also go to your shared feed',
+    'pt': 'Fotos novas do dispositivo também vão para o feed compartilhado',
+    'it': 'Le nuove foto dal dispositivo andranno anche nel feed condiviso',
+    'es': 'Las fotos nuevas del dispositivo también irán al feed compartido',
+    'fr':
+        'Les nouvelles photos de cet appareil iront aussi dans votre fil commun',
+    'de': 'Neue Fotos vom Gerät erscheinen auch im gemeinsamen Feed',
+  },
+  'widgetPhotosPartSaved': {
+    'ru': 'Часть фото уже в общей ленте. Повторите сохранение для виджета.',
+    'en':
+        'Some photos are already in your shared feed. Try saving the widget again.',
+    'pt':
+        'Algumas fotos já estão no feed compartilhado. Tente salvar o widget de novo.',
+    'it':
+        'Alcune foto sono già nel feed condiviso. Riprova a salvare il widget.',
+    'es':
+        'Algunas fotos ya están en el feed compartido. Vuelve a guardar el widget.',
+    'fr':
+        'Certaines photos sont déjà dans le fil commun. Réessayez d’enregistrer le widget.',
+    'de':
+        'Einige Fotos sind schon im gemeinsamen Feed. Speichere das Widget erneut.',
+  },
+  'widgetPhotosReorder': {
+    'ru': 'Перетащите за ручку или нажмите на позицию фото',
+    'en': 'Drag a handle or tap a photo’s position',
+    'pt': 'Arraste a alça ou toque na posição da foto',
+    'it': 'Trascina la maniglia o tocca la posizione della foto',
+    'es': 'Arrastra el asa o toca la posición de una foto',
+    'fr': 'Faites glisser la poignée ou touchez la position de la photo',
+    'de': 'Ziehe am Griff oder tippe auf die Position des Fotos',
+  },
+  'widgetPhotosLimit': {
+    'ru': 'Превышен лимит в 10 фото. Выберите меньше снимков.',
+    'en': 'A widget holds up to 10 photos. Choose fewer photos.',
+    'pt': 'O widget aceita até 10 fotos. Selecione menos fotos.',
+    'it': 'Il widget può contenere fino a 10 foto. Scegline meno.',
+    'es': 'El widget admite hasta 10 fotos. Elige menos.',
+    'fr': 'Le widget accepte 10 photos maximum. Sélectionnez-en moins.',
+    'de': 'Das Widget fasst bis zu 10 Fotos. Wähle weniger aus.',
+  },
 };

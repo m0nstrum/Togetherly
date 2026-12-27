@@ -8,6 +8,9 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/pair_data.dart';
+import '../fork/e2e/fork_e2e.dart';
+import '../utils/invitation.dart';
+import '../widgets/invite_code_formatter.dart';
 import '../services/locale_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/profile_theme.dart';
@@ -207,69 +210,15 @@ class _InvitePartnerScreenState extends State<InvitePartnerScreen> {
   }
 
   /// Ввод кода партнёра: пришли первым не мы, а нас.
-  void _enterCode() {
-    final controller = TextEditingController();
-    final cs = _cs;
-    showAppSheet<void>(
+  Future<void> _enterCode() async {
+    final formatter = InviteCodeFormatter();
+    final code = await showAppSheet<String>(
       context,
-      builder: (ctx) => SheetScaffold(
-        title: _s.enterPartnerCode,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: controller,
-                autofocus: true,
-                textAlign: TextAlign.center,
-                textCapitalization: TextCapitalization.characters,
-                style: TextStyle(
-                  fontFamily: ProfileTheme.displayFont,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 6,
-                  color: cs.onSurface,
-                ),
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: cs.surfaceContainerHighest,
-                  hintText: 'XXXX-XX',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(999),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: () async {
-                    final code = controller.text.trim().toUpperCase();
-                    if (code.isEmpty) return;
-                    Navigator.of(ctx).pop();
-                    await _submitCode(code);
-                  },
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: const StadiumBorder(),
-                  ),
-                  child: Text(
-                    _s.connect,
-                    style: const TextStyle(
-                      fontFamily: ProfileTheme.bodyFont,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (ctx) => _InviteEntry(formatter: formatter),
     );
+    if (!mounted || code == null || _pair.isPaired) return;
+    ForkE2E.rememberFragment(code, formatter.fragmentFor(code));
+    await _submitCode(code);
   }
 
   Future<void> _submitCode(String code) async {
@@ -544,6 +493,94 @@ class _InvitePartnerScreenState extends State<InvitePartnerScreen> {
         shape: const StadiumBorder(),
         backgroundColor: cs.secondaryContainer,
         foregroundColor: cs.onSecondaryContainer,
+      ),
+    );
+  }
+}
+
+class _InviteEntry extends StatefulWidget {
+  const _InviteEntry({required this.formatter});
+  final InviteCodeFormatter formatter;
+  @override
+  State<_InviteEntry> createState() => _InviteEntryState();
+}
+
+class _InviteEntryState extends State<_InviteEntry> {
+  final _controller = TextEditingController();
+  bool _invalid = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _controller.text;
+    if (!isInviteCode(code)) {
+      setState(() => _invalid = true);
+      return;
+    }
+    if (ModalRoute.of(context)?.isCurrent ?? false) {
+      Navigator.pop(context, code);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = LocaleService.current;
+    final cs = Theme.of(context).colorScheme;
+    return SheetScaffold(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              s.enterPartnerCode,
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              textInputAction: TextInputAction.done,
+              textAlign: TextAlign.center,
+              textCapitalization: TextCapitalization.characters,
+              inputFormatters: [widget.formatter],
+              onChanged: (_) {
+                if (_invalid) setState(() => _invalid = false);
+              },
+              onSubmitted: (_) => _submit(),
+              style: TextStyle(
+                fontFamily: ProfileTheme.bodyFont,
+                fontSize: 21,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 2,
+                color: cs.onSurface,
+              ),
+              decoration: InputDecoration(
+                filled: true,
+                fillColor: cs.surfaceContainerHighest,
+                hintText: s.enterCode,
+                errorText: _invalid ? s.invalidCodeTryAgain : null,
+                errorMaxLines: 4,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(20),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: _submit,
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 52)),
+              child: Text(s.connect),
+            ),
+          ],
+        ),
       ),
     );
   }

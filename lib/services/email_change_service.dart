@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:pocketbase/pocketbase.dart';
 
 import 'locale_service.dart';
+import 'device_session.dart';
 import 'pocketbase_service.dart';
 
 /// Смена почты аккаунта кодом из письма (server/internal/handler/email.go).
@@ -106,14 +107,18 @@ class EmailChangeService {
   /// Подтвердить код. Сервер меняет почту и выдаёт новый токен: смена почты
   /// обнуляет прежние, и без него человека выкинуло бы из приложения.
   Future<EmailChangeResult> confirm(String email, String code) async {
+    final uid = _pb.authStore.record?.id;
     final res = await _post('/api/account/email-change/confirm', {
       'email': email.trim(),
       'code': code.trim(),
     });
     if (!res.ok || res.token.isEmpty) return res;
+    if (uid == null || uid != _pb.authStore.record?.id) {
+      return const EmailChangeResult.failed(EmailChangeError.network);
+    }
     _pb.authStore.save(res.token, _pb.authStore.record);
     try {
-      await _pb.collection('users').authRefresh();
+      await _pb.refreshSession();
     } catch (e) {
       // Токен уже новый и рабочий, запись освежится при следующем заходе.
       debugPrint('email-change: authRefresh $e');

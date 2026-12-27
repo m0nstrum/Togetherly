@@ -140,4 +140,12 @@ const Map<String, String> homeZh = {
   'giftForAd': '看广告',
   'giftForFree': '免费',
   'giftAdHint': '每天最多可以看广告送三次礼物。',
+  'quickMemoryOffline': '回忆已保存在手机上，联网后会同步。',
+  'quickWidgetFailed': '小组件更新失败。',
+  'quickMemoryFailed': '未能加入回忆。',
+  'quickWidgetSent': '照片已发送到小组件。',
+  'memoryTargetChanged': '账号或伴侣已更改，请重新打开回忆。',
+  'memoryChangeFailed': '未能保存回忆，请重试。',
+  'memoryOneVideo': '每条回忆仅支持一个视频。长按移除多余视频。',
+  'memoryEditPhotosOnly': '编辑时只能添加照片。请选择不含视频的照片。',
 };

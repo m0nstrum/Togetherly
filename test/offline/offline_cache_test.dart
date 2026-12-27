@@ -228,7 +228,8 @@ void main() {
       expect(mc.isLocalRef('localfile:///a/b.webp'), isTrue);
       expect(mc.isLocalRef('pb://media/x/y.webp'), isFalse);
       expect(mc.isLocalRef(null), isFalse);
-      expect(mc.localPath('localfile:///a/b.webp'), '/a/b.webp');
+      // Схема распознаётся даже у битой записи, но читать посторонний файл нельзя.
+      expect(mc.localPath('localfile:///a/b.webp'), isNull);
       expect(mc.localPath('pb://x'), isNull);
     });
 

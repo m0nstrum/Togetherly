@@ -1,3 +1,5 @@
+import '../../models/photo_delivery.dart';
+export '../../models/photo_delivery.dart' show PhotoDestinations;
 import 'package:flutter/material.dart';
 import '../../theme/fonts.dart';
 import '../../services/locale_service.dart';
@@ -6,18 +8,6 @@ import '../../theme/app_theme.dart';
 // ══════════════════════════════════════════════════════════════════════════════
 // PHOTO DESTINATION SHEET — куда отправить фото из парного виджета
 // ══════════════════════════════════════════════════════════════════════════════
-
-/// Результат выбора направлений для загруженного фото.
-class PhotoDestinations {
-  final bool toPairWidget;
-  final bool toPartnerWidget;
-  final bool toMemories;
-  const PhotoDestinations({
-    required this.toPairWidget,
-    required this.toPartnerWidget,
-    required this.toMemories,
-  });
-}
 
 class PhotoDestinationSheet extends StatefulWidget {
   final AppTheme theme;

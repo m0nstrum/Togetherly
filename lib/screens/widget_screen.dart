@@ -6,7 +6,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:sentry_flutter/sentry_flutter.dart';
+import '../services/photo_sender.dart';
+import '../widgets/photo_progress.dart';
 import '../widgets/note_editor_sheet.dart';
 import '../widgets/mood_image.dart';
 import '../widgets/storage_image.dart';
@@ -37,13 +38,10 @@ import '../models/widget_data.dart';
 import '../models/year_progress.dart';
 import '../models/user_data.dart';
 import '../models/mood_entry.dart';
-import '../models/memory.dart';
 import '../services/media_service.dart';
 import '../services/pocketbase_service.dart';
 import '../services/rewarded_ad_service.dart';
-import '../services/pb_auth_service.dart';
 import '../services/pb_data_service.dart';
-import '../services/memory_repository.dart';
 import '../services/miss_you_repository.dart';
 import '../services/home_widget_service.dart';
 import '../services/level_service.dart';
@@ -63,8 +61,7 @@ import '../theme/profile_theme.dart';
 import '../widgets/common/m3_loading.dart';
 import '../widgets/pair_preview_divider.dart';
 import 'home/widgets/mood_picker_dialog.dart';
-import 'home/widgets/photo_day_carousel_editor.dart';
-import 'home/widgets/memory_photo_picker.dart';
+import 'widget_screen/photo_collection_editor.dart';
 import 'postcard/postcard_editor_screen.dart';
 import '../widgets/common/app_dialog.dart';
 import '../widgets/app_sheet.dart';
@@ -487,16 +484,21 @@ class _WidgetScreenState extends State<WidgetScreen>
     await _ws.syncNow();
   }
 
+  int _photosRevision = 0;
   Future<void> _loadPhotoDayWidgets() async {
+    final group = _pair.pairId;
+    final revision = ++_photosRevision;
     final next = await _loadPhotoDayWidgetsSilent();
-    if (!mounted) return;
+    if (!mounted || group != _pair.pairId || revision != _photosRevision)
+      return;
     setState(() => _photoDay = next);
   }
 
   Future<void> _selectPhotoDayWidget(int widgetId) async {
     final hws = HomeWidgetService.instance;
+    final group = _pair.pairId;
     final kind = await hws.getPhotoDayWidgetKind(widgetId);
-    if (!mounted) return;
+    if (!mounted || group != _pair.pairId) return;
     setState(
       () => _photoDay = _photoDay.select(widgetId, partner: kind == 'partner'),
     );
@@ -574,230 +576,37 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
   }
 
-  Future<void> _showPhotoDayPhotoSourcePicker(int widgetId) async {
-    await _selectPhotoDayWidget(widgetId);
-    if (!mounted) return;
+  WidgetPhotoEditor get _photoEditor => WidgetPhotoEditor(
+    context: context,
+    pair: _pair,
+    theme: _t,
+    widgets: _ws,
+    saveAsMemory: _savePhotoAsMemory,
+    select: _selectPhotoDayWidget,
+    reload: _loadPhotoDayWidgets,
+  );
 
-    final hws = HomeWidgetService.instance;
-
-    // Каждый виджет редактирует ТОЛЬКО свои фото (per-widgetId).
-    // Новый виджет открывается с пустым редактором — фото Firestore других
-    // виджетов сюда не подставляются, чтобы каждый экземпляр был уникальным.
-    final List<String> initialPaths = await hws.getPhotoDayWidgetUrls(widgetId);
-
-    final initialRotationType = await hws.getPhotoDayWidgetRotationType(
-      widgetId,
-    );
-    final initialRotationInterval = await hws.getPhotoDayWidgetRotationInterval(
-      widgetId,
-    );
-
-    if (!mounted) return;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      // Высоту редактор держит сам перетаскиванием.
-      topGap: 0,
-      builder: (ctx) => PhotoDayCarouselEditor(
-        theme: _t,
-        initialPaths: initialPaths,
-        initialRotationType: initialRotationType,
-        initialRotationInterval: initialRotationInterval,
-        onPickFromMemories: _pair.pairId.isNotEmpty
-            ? (maxCount) => MemoryPhotoPicker.show(
-                ctx,
-                groupId: _pair.pairId,
-                theme: _t,
-                maxCount: maxCount,
-                alreadySelected: initialPaths,
-              )
-            : null,
-        onSave:
-            ({
-              required paths,
-              required rotationType,
-              required rotationInterval,
-            }) async {
-              await _saveCarouselForWidget(
-                widgetId: widgetId,
-                paths: paths,
-                rotationType: rotationType,
-                rotationInterval: rotationInterval,
-              );
-            },
-      ),
-    );
-  }
-
-  Future<void> _showPhotoForPartnerSourcePicker() async {
-    if (_pair.pairId.isEmpty) return;
-
-    final initialPaths = _ws.myData?.photoForPartnerUrls ?? const <String>[];
-
-    if (!mounted) return;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      topGap: 0,
-      builder: (ctx) => PhotoDayCarouselEditor(
-        theme: _t,
-        initialPaths: initialPaths,
-        initialRotationType: 'none',
-        initialRotationInterval: 60,
-        onPickFromMemories: (maxCount) => MemoryPhotoPicker.show(
-          ctx,
-          groupId: _pair.pairId,
-          theme: _t,
-          maxCount: maxCount,
-          alreadySelected: initialPaths,
-        ),
-        onSave:
-            ({
-              required paths,
-              required rotationType,
-              required rotationInterval,
-            }) async {
-              await _savePhotosForPartner(paths);
-            },
-      ),
-    );
-  }
-
-  Future<void> _saveCarouselForWidget({
-    required int widgetId,
-    required List<String> paths,
-    required String rotationType,
-    required int rotationInterval,
-  }) async {
-    final hws = HomeWidgetService.instance;
-    final fb = MediaService();
-
-    List<String> uploadedUrls = [];
-
-    // Upload local files, keep remote urls (http/https, gs:// or sb://)
-    for (int i = 0; i < paths.length; i++) {
-      final path = paths[i];
-      if (path.startsWith('http') ||
-          path.startsWith('gs://') ||
-          path.startsWith('sb://') ||
-          path.startsWith('pb://')) {
-        // Уже загруженный URL (в т.ч. pb:// — фото «из ленты») — переиспользуем,
-        // НЕ пытаемся грузить как локальный файл (File(pb://) не существует).
-        uploadedUrls.add(path);
-      } else {
-        try {
-          final uid = PocketBaseService().userId ?? '';
-          final ts = DateTime.now().millisecondsSinceEpoch;
-          // Когда pairId пустой (соло-режим), используем uid как папку.
-          // Путь с пустым сегментом (widget//uid.jpg) сервер не принимает.
-          final folder = _pair.pairId.isNotEmpty ? _pair.pairId : uid;
-
-          if (_savePhotoAsMemory && _pair.pairId.isNotEmpty) {
-            final destination = 'memories/$folder/photo_day_$ts.jpg';
-            final uploadedUrl = await fb.uploadFile(path, destination);
-            if (uploadedUrl != null) {
-              final me = PbAuthService().currentProfile();
-              await MemoryRepository().add(
-                groupId: _pair.pairId,
-                authorName: (me?['displayName'] as String?) ?? '',
-                authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-                type: MemoryType.photo,
-                imageUrl: uploadedUrl,
-                caption: LocaleService.current.setAsPhotoOfDay,
-              );
-              uploadedUrls.add(uploadedUrl);
-            }
-          } else {
-            final uploadedUrl = await fb.uploadFile(
-              path,
-              'widget/$folder/${uid}_$ts.jpg',
-            );
-            if (uploadedUrl != null) uploadedUrls.add(uploadedUrl);
-          }
-        } catch (e) {
-          debugPrint('Failed to upload photo for carousel: $e');
-        }
-      }
-    }
-
-    // Per-widget URL-набор: каждый экземпляр виджета держит СВОИ фото.
-    await hws.setPhotoDayWidgetUrls(widgetId, uploadedUrls);
-
-    // Личный фото-виджет — всегда custom (без режима «случайное из воспоминаний»).
-    await hws.setPhotoDayWidgetMode(widgetId, 'custom');
-    await hws.setPhotoDayWidgetRotationType(widgetId, rotationType);
-    await hws.setPhotoDayWidgetRotationInterval(widgetId, rotationInterval);
-
-    // Provide the first local path for backward compatibility preview logic
-    if (paths.isNotEmpty) {
-      await hws.setPhotoDayWidgetCustomPath(widgetId, paths.first);
-    }
-
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-
-    // Набор уже сохранён — дальше идёт наполнение самого виджета: скачать
-    // каждый снимок, ужать, положить в контейнер. Восемь фото по мобильной
-    // сети — это минуты, и всё это время лист держал человека спиннером
-    // («после добавления фото бесконечная загрузка», 04.09.2026). Ждём
-    // недолго и отпускаем: обновление доделает себя само, а следующий заход
-    // на экран покажет результат.
+  bool _editingPhotos = false;
+  Future<void> _editPhotos(
+    Future<void> Function(WidgetPhotoEditor) action,
+  ) async {
+    if (!mounted || _editingPhotos) return;
+    _editingPhotos = true;
     try {
-      await hws
-          .refreshPhotoOfDay(_pair.pairId, widgetId: widgetId)
-          .timeout(const Duration(seconds: 12));
-    } on TimeoutException {
-      debugPrint('_saveCarouselForWidget: виджет наполнится в фоне');
+      await action(_photoEditor);
+    } finally {
+      _editingPhotos = false;
     }
-    await _loadPhotoDayWidgets();
   }
 
-  Future<void> _savePhotosForPartner(List<String> paths) async {
-    final fb = MediaService();
-    final uid = PocketBaseService().userId ?? '';
-    final groupId = _pair.pairId;
-    if (uid.isEmpty || groupId.isEmpty) return;
+  Future<void> _showPhotoDayPhotoSourcePicker(int widgetId) =>
+      _editPhotos((editor) => editor.open(widgetId: widgetId));
 
-    final uploadedUrls = <String>[];
+  Future<void> _showPhotoForPartnerSourcePicker() =>
+      _editPhotos((editor) => editor.open());
 
-    for (final path in paths) {
-      if (path.startsWith('http') ||
-          path.startsWith('gs://') ||
-          path.startsWith('sb://') ||
-          path.startsWith('pb://')) {
-        uploadedUrls.add(path);
-        continue;
-      }
-
-      try {
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final uploadedUrl = await fb.uploadFile(
-          path,
-          'widget/$groupId/${uid}_partner_$ts.jpg',
-        );
-        if (uploadedUrl != null) {
-          uploadedUrls.add(uploadedUrl);
-        }
-      } catch (e) {
-        debugPrint('Failed to upload photo for partner widget: $e');
-      }
-    }
-
-    await _ws.updatePhotoForPartnerCarousel(uploadedUrls);
-    // Не вызываем refreshPhotoOfDay здесь: виджет «Фото партнёра» на ЭТОМ устройстве
-    // показывает фото ПАРТНЁРА, а не мои. Устройство партнёра обновится само через
-    // Firestore-листенер, когда получит изменение моего документа.
-    await _loadPhotoDayWidgets();
-  }
-
-  Future<void> _clearPhotosForPartner() async {
-    await _ws.clearPhotoForPartner();
-    await _loadPhotoDayWidgets();
-    if (!mounted) return;
-    _liveSnack(LocaleService.current.photosForPartnerRemoved);
-  }
+  Future<void> _clearPhotosForPartner() =>
+      _editPhotos((editor) => editor.clearForPartner());
 
   Future<void> _renamePhotoDayWidget(int widgetId, String nextName) async {
     final trimmedName = nextName.trim();
@@ -4760,22 +4569,28 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
   }
 
-  Future<void> _pickPhoto() async {
+  Future<void> _pickPhoto() => PhotoSession.run(
+    pair: _pair,
+    mounted: () => mounted,
+    action: _choosePhoto,
+  );
+
+  Future<void> _choosePhoto(PhotoSession session) async {
     final liveActive = await WidgetAnimService.instance.isActive();
-    if (!mounted) return;
+    if (!mounted || !session.active()) return;
     final choice = await showModalBottomSheet<Object>(
       context: context,
       backgroundColor: Colors.transparent,
       builder: (ctx) => PhotoSourceSheet(theme: _t, liveActive: liveActive),
     );
-    if (choice == null || !mounted) return;
+    if (choice == null || !mounted || !session.active()) return;
     if (choice == kPickLiveVideo) {
       await _pickLiveVideo();
       return;
     }
     if (choice == kDropLiveVideo) {
       await WidgetAnimService.instance.clear();
-      if (!mounted) return;
+      if (!mounted || !session.active()) return;
       _liveSnack(ruEn('Живое фото убрано', 'Live photo removed'));
       return;
     }
@@ -4790,26 +4605,30 @@ class _WidgetScreenState extends State<WidgetScreen>
         maxHeight: 1920,
       ),
     );
-    if (file == null || !mounted) return;
+    if (file == null || !mounted || !session.active()) return;
 
     // Кадр на рабочем столе обрезается по ячейке, и решать, что останется в
     // кадре, должен человек, а не BoxFit.cover. Отказ от кроппера означает
     // «оставить как есть», а не отмену постановки фото.
     final photoPath =
         await cropPhoto(file.path, accentColor: _t.primary) ?? file.path;
-    if (!mounted) return;
+    if (!mounted || !session.active()) return;
 
     // Соло-режим: партнёра/воспоминаний нет — старое поведение (только мой виджет).
     if (_pair.pairId.isEmpty) {
-      _showPhotoLoader();
-      await _ws.updatePhoto(photoPath);
-      if (mounted) Navigator.of(context).pop(); // закрываем лоадер
+      final ok = await withPhotoProgress(
+        context,
+        () => _ws.updatePhoto(photoPath),
+      );
+      if (mounted && session.active() && !ok) {
+        AppSnack.error(context, LocaleService.current.failedUploadPhoto);
+      }
       return;
     }
 
     // Куда отправить фото — три независимых тумблера (запоминаются).
     final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
+    if (!mounted || !session.active()) return;
     final dest = await showModalSheet<PhotoDestinations>(
       context: context,
       isScrollControlled: true,
@@ -4824,84 +4643,24 @@ class _WidgetScreenState extends State<WidgetScreen>
         initialToMemories: _ws.autoSendPhotoToMemory,
       ),
     );
-    if (dest == null || !mounted) return;
+    if (dest == null || !mounted || !session.active()) return;
     if (!dest.toPairWidget && !dest.toPartnerWidget && !dest.toMemories) return;
 
-    // Запоминаем выбор для следующего раза.
-    await prefs.setBool('widget_sendPhotoToPairWidget', dest.toPairWidget);
-    await prefs.setBool(
-      'widget_sendPhotoToPartnerWidget',
-      dest.toPartnerWidget,
+    await session.remember(_ws, prefs, dest);
+    if (!mounted || !session.active()) return;
+    final result = await withPhotoProgress(
+      context,
+      () => session.send(
+        widgets: _ws,
+        destinations: dest,
+        path: photoPath,
+        caption: LocaleService.current.widgetPhotoCaption,
+      ),
     );
-    await _ws.setAutoSendPhotoToMemory(dest.toMemories);
-
-    if (!mounted) return;
-    _showPhotoLoader();
-
-    // Один аплоад → раздаём по выбранным направлениям.
-    final fb = MediaService();
-    final uid = PocketBaseService().userId ?? '';
-    final ts = DateTime.now().millisecondsSinceEpoch;
-    final url = await fb.uploadFile(
-      photoPath,
-      'widget/${_pair.pairId}/${uid}_$ts.jpg',
-    );
-
-    var memoryFailed = false;
-    if (url != null) {
-      // 1. Парный виджет (моя половина + у партнёра как фолбэк).
-      if (dest.toPairWidget) {
-        await _ws.updatePhotoUrl(url);
-      }
-      // 2. Виджет «Фото партнёра» — то, что осознанно показываем партнёру.
-      if (dest.toPartnerWidget) {
-        await _ws.updatePhotoForPartnerUrl(url);
-        await HomeWidgetService.instance.refreshPhotoOfDay(_pair.pairId);
-        await _loadPhotoDayWidgets();
-      }
-      // 3. Лента воспоминаний.
-      if (dest.toMemories) {
-        try {
-          final me = PbAuthService().currentProfile();
-          final created = await MemoryRepository().add(
-            groupId: _pair.pairId,
-            authorName: (me?['displayName'] as String?) ?? '',
-            authorAvatar: (me?['avatarUrl'] as String?) ?? '',
-            type: MemoryType.photo,
-            imageUrl: url,
-            caption: LocaleService.current.widgetPhotoCaption,
-          );
-          // add() == null → тихий дроп (нет сессии/пустой groupId): фото ушло в
-          // виджет, но не в ленту. Раньше это молча терялось — теперь фиксируем и
-          // сообщаем пользователю, а не делаем вид, что всё сохранилось.
-          if (created == null && mounted) {
-            unawaited(
-              Sentry.captureMessage(
-                'Widget photo: memory add returned null (не добавилось в ленту)',
-                withScope: (s) {
-                  s.level = SentryLevel.error;
-                  s.setExtra('isLoggedIn', PocketBaseService().isLoggedIn);
-                  s.setExtra('userIdNull', PocketBaseService().userId == null);
-                  s.setExtra('pairIdEmpty', _pair.pairId.isEmpty);
-                },
-              ),
-            );
-            memoryFailed = true;
-          }
-        } catch (e) {
-          debugPrint('Widget → Memory (photo) failed: $e');
-          memoryFailed = true;
-        }
-      }
-    }
-
-    if (mounted) Navigator.of(context).pop(); // закрываем лоадер
-    if (mounted && url == null) {
-      // Загрузка не удалась (сеть/сессия). Раньше лоадер просто исчезал без
-      // объяснений — теперь честно сообщаем, как на главном экране.
-      AppSnack.error(context, LocaleService.current.failedUploadPhoto);
-    } else if (mounted && memoryFailed) {
-      AppSnack.error(context, LocaleService.current.memoryNotSaved);
+    if (!mounted || !session.active() || result == null) return;
+    showPhotoResult(context, result);
+    if (dest.toPartnerWidget && result.widgets == DeliveryState.added) {
+      await _loadPhotoDayWidgets();
     }
   }
 

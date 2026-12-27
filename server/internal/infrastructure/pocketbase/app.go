@@ -86,6 +86,7 @@ func Configure(app core.App, cfg config.Config, log *slog.Logger) {
 	})
 	bindAllFree(app)
 	handler.EmailCaseLogin(app)
+	handler.RememberDevice(app)
 	acc := bindAccount(app, log)
 	gateway := meta.New(safefetch.New(safefetch.Options{}), 64<<20, time.Now)
 	maps := meta.New(safefetch.New(safefetch.Options{MaxBytes: 8 << 20}), 64<<20, time.Now)
@@ -116,6 +117,7 @@ func Configure(app core.App, cfg config.Config, log *slog.Logger) {
 	app.Cron().MustAdd("widgetAnimSweep", "*/10 * * * *", func() { anim.Sweep(context.Background()) })
 	ringer := ring.New(ringPairs{app}, ringPublisher{notify}, ring.Options{}, time.Now)
 	app.OnServe().BindFunc(func(e *core.ServeEvent) error {
+		e.Router.Bind(privateActivity())
 		e.Router.GET("/api/fork/realtime-key", func(event *core.RequestEvent) error {
 			if !pub.Enabled() {
 				return event.JSON(http.StatusServiceUnavailable, map[string]any{"error": "realtime_unavailable"})
@@ -147,6 +149,7 @@ func Configure(app core.App, cfg config.Config, log *slog.Logger) {
 		})
 		handler.RealtimeTokens(e.Router, cfg.Centrifugo.TokenHMAC)
 		handler.WatchRooms(e.Router, cfg.Centrifugo.TokenHMAC, pub)
+		handler.DeviceSessions(e.Router)
 		handler.PasswordReset(e.Router, time.Now, log)
 		handler.EmailChange(e.Router, time.Now, log)
 		handler.Music(e.Router, music.New(safefetch.New(safefetch.Options{Timeout: 8 * time.Second, MaxBytes: 1 << 20})), log)
@@ -403,6 +406,8 @@ var rateLimitRules = []core.RateLimitRule{
 	{Label: "POST /api/waiting/claim", MaxRequests: 10, Duration: 300},
 	{Label: "/api/link/preview", MaxRequests: 30, Duration: 60},
 	{Label: "*:authWithPassword", MaxRequests: 10, Duration: 60},
+	{Label: "*:authRefresh", MaxRequests: 60, Duration: 60},
+	{Label: "POST /api/auth/device/", MaxRequests: 60, Duration: 60},
 	{Label: "*:requestPasswordReset", MaxRequests: 3, Duration: 300},
 	{Label: "*:confirmPasswordReset", MaxRequests: 10, Duration: 300},
 	{Label: "*:requestVerification", MaxRequests: 3, Duration: 300},

@@ -1,7 +1,6 @@
 import '../fork/ui/feedback.dart'; // fork (PLAN 2.2)
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:pocketbase/pocketbase.dart';
@@ -10,7 +9,9 @@ import '../fork/meta_direct.dart';
 import '../fork/e2e/fork_e2e.dart';
 import '../fork/e2e/profile.dart';
 import '../models/miss_you_event.dart';
-import '../models/invite_code_state.dart';
+import 'invite_registry.dart';
+import '../utils/invitation.dart';
+import 'locale_service.dart';
 import '../models/streak_alive.dart';
 import '../models/timer_sync.dart';
 import '../utils/calendar_day.dart';
@@ -19,7 +20,9 @@ import '../utils/pair_time.dart';
 import 'avatar_frames.dart';
 import 'love_test_id.dart';
 import 'offline/local_store.dart';
+import 'offline/memory_media_refs.dart';
 import 'pb_errors.dart';
+import 'device_session.dart';
 import 'pocketbase_service.dart';
 import 'upsert_backoff.dart';
 import 'upsert_id_cache.dart';
@@ -224,6 +227,7 @@ class PbDataService {
     Map<String, dynamic> params,
     Map<String, dynamic> body, {
     String op = 'upsert',
+    bool Function()? active,
   }) async {
     final f = _pb.filter(filter, params);
     // Записи вроде геопозиции обновляются постоянно, а ищутся фильтром: без
@@ -239,6 +243,7 @@ class PbDataService {
       final knownId = _upsertIds[cacheKey];
       if (knownId != null) {
         try {
+          if (active != null && !active()) return false;
           await _pb.collection(col).update(knownId, body: body);
           return true;
         } on ClientException catch (e) {
@@ -251,12 +256,15 @@ class PbDataService {
         }
       }
       try {
+        if (active != null && !active()) return false;
         final existing = await _pb.collection(col).getFirstListItem(f);
         _upsertIds.remember(cacheKey, existing.id);
+        if (active != null && !active()) return false;
         await _pb.collection(col).update(existing.id, body: body);
       } on ClientException catch (e) {
         if (e.statusCode == 404) {
           try {
+            if (active != null && !active()) return false;
             final made = await _pb.collection(col).create(body: body);
             _upsertIds.remember(cacheKey, made.id);
           } on ClientException catch (e2) {
@@ -265,8 +273,10 @@ class PbDataService {
             // на unique-индексе). Перечитываем и обновляем существующую вместо
             // потери записи.
             if (!alreadyExists(e2)) rethrow;
+            if (active != null && !active()) return false;
             final existing = await _pb.collection(col).getFirstListItem(f);
             _upsertIds.remember(cacheKey, existing.id);
+            if (active != null && !active()) return false;
             await _pb.collection(col).update(existing.id, body: body);
           }
         } else {
@@ -277,7 +287,7 @@ class PbDataService {
       return true;
     } catch (e) {
       _upsertQuiet.failed(cacheKey, now: DateTime.now());
-      debugPrint('PbData.$op($col) failed: $e');
+      debugPrint('PbData.$op($col) failed (${e.runtimeType})');
       return false;
     }
   }
@@ -690,10 +700,10 @@ class PbDataService {
       // Отказ роута приходит исключением, а причина — телом ответа. Без неё
       // человек видит «не получилось» и не знает, что делать.
       lastWaitingError = (e.response['message'] ?? '').toString();
-      debugPrint('PbData.waitingCreate ${e.statusCode}: $lastWaitingError');
+      debugPrint('PbData.waitingCreate ${e.statusCode}');
       return null;
     } catch (e) {
-      debugPrint('PbData.waitingCreate failed: $e');
+      debugPrint('PbData.waitingCreate failed: ${e.runtimeType}');
       return null;
     }
   }
@@ -717,7 +727,7 @@ class PbDataService {
             : (returnDate == null ? null : _iso(returnDate)),
       );
     } catch (e) {
-      debugPrint('PbData.waitingUpdate failed: $e');
+      debugPrint('PbData.waitingUpdate failed: ${e.runtimeType}');
       return false;
     }
   }
@@ -727,6 +737,10 @@ class PbDataService {
   String? lastWaitingError;
 
   Future<Map<String, dynamic>?> waitingClaim(String code) async {
+    if (!isInviteCode(code)) {
+      lastWaitingError = LocaleService.current.invalidCodeTryAgain;
+      return null;
+    }
     lastWaitingError = null;
     try {
       final res = await _pb.send(
@@ -744,10 +758,10 @@ class PbDataService {
       return map;
     } on ClientException catch (e) {
       lastWaitingError = (e.response['message'] ?? '').toString();
-      debugPrint('PbData.waitingClaim ${e.statusCode}: $lastWaitingError');
+      debugPrint('PbData.waitingClaim ${e.statusCode}');
       return null;
     } catch (e) {
-      debugPrint('PbData.waitingClaim failed: $e');
+      debugPrint('PbData.waitingClaim failed: ${e.runtimeType}');
       return null;
     }
   }
@@ -762,7 +776,7 @@ class PbDataService {
       );
       return res is Map && res['success'] == true;
     } catch (e) {
-      debugPrint('PbData.waitingApprove failed: $e');
+      debugPrint('PbData.waitingApprove failed: ${e.runtimeType}');
       return false;
     }
   }
@@ -781,7 +795,7 @@ class PbDataService {
       if (map['success'] != true) return null;
       return (map['code'] ?? '').toString();
     } catch (e) {
-      debugPrint('PbData.waitingReset failed: $e');
+      debugPrint('PbData.waitingReset failed: ${e.runtimeType}');
       return null;
     }
   }
@@ -808,10 +822,10 @@ class PbDataService {
       return true;
     } on ClientException catch (e) {
       lastWaitingError = (e.response['message'] ?? '').toString();
-      debugPrint('PbData.waitingCancel ${e.statusCode}: $lastWaitingError');
+      debugPrint('PbData.waitingCancel ${e.statusCode}');
       return false;
     } catch (e) {
-      debugPrint('PbData.waitingCancel failed: $e');
+      debugPrint('PbData.waitingCancel failed: ${e.runtimeType}');
       return false;
     }
   }
@@ -1092,159 +1106,31 @@ class PbDataService {
   }
 
   // ══════════════════════════════════════════════ INVITE CODES (Фаза 2)
-  // Коллекция invite_codes: code (uniq), owner_uid, group_id?. Аналог Firestore
-  // inviteCodes/{code}. Приём кода создаёт/восстанавливает/входит в группу;
-  // партнёр подхватывает её через watchMyGroups (members ~ uid). Правила PB
-  // открыты для authed (тест-постура) — любой залогиненный может найти чужой
-  // код для приёма; ужесточить до членства перед публикой.
-  static const String _codeChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  InviteRegistry _invites(bool Function()? stillCurrent) => InviteRegistry(
+    _pb,
+    () => PocketBaseService().userId,
+    stillCurrent: stillCurrent,
+  );
 
-  String _newCode() {
-    final r = Random.secure();
-    return List.generate(
-      6,
-      (_) => _codeChars[r.nextInt(_codeChars.length)],
-    ).join();
-  }
-
-  Future<RecordModel?> lookupInviteCode(String code) async {
-    if (code.isEmpty) return null;
-    try {
-      return await _pb
-          .collection('invite_codes')
-          .getFirstListItem(_pb.filter('code = {:c}', {'c': code}));
-    } catch (e) {
-      if (e is ClientException && e.statusCode == 404) return null;
-      debugPrint('PbData.lookupInviteCode($code) failed: $e');
-      return null;
-    }
-  }
-
-  /// Живёт ли [code] на сервере и принадлежит ли он [ownerUid].
-  ///
-  /// Нужен, чтобы поймать фантомный код: сборки до 24 июля при недоступном
-  /// сервере рисовали код сами, и он осел в памяти телефона навсегда —
-  /// перевыпуск идёт только на пустом поле. Партнёр вводил такой код и получал
-  /// «Код не найден» при живом с виду коде (95 отказов в сутки на 33 человека).
-  ///
-  /// `null` — ответа нет (офлайн, таймаут, нет живой сессии): звонящий НЕ
-  /// должен трогать код, иначе рабочий код заменится на пустой при первом же
-  /// обрыве связи.
-  ///
-  /// Ответ пишется в [ConfirmedInviteCodes]: экран раздаёт только те коды,
-  /// что сервер подтвердил.
   Future<bool?> inviteCodeIsMine(
     String code, {
     required String ownerUid,
-  }) async {
-    if (code.isEmpty || ownerUid.isEmpty) return null;
-    // С протухшим токеном PocketBase считает запрос гостевым и отдаёт по
-    // правилу owner-only пустой список, а SDK превращает его в 404. Такой 404
-    // про код ничего не говорит, поэтому без живого токена не спрашиваем.
-    if (!_pb.authStore.isValid) return null;
-    try {
-      final rec = await _pb
-          .collection('invite_codes')
-          .getFirstListItem(_pb.filter('code = {:c}', {'c': code}))
-          .timeout(const Duration(seconds: 10));
-      final mine = rec.getStringValue('owner_uid') == ownerUid;
-      if (mine) {
-        ConfirmedInviteCodes.confirm(code, ownerUid: ownerUid);
-      } else {
-        ConfirmedInviteCodes.forget(code);
-      }
-      return mine;
-    } on ClientException catch (e) {
-      // 404 — записи нет: код фантомный. Правило listRule у коллекции
-      // owner-only, так что свой код виден всегда, и при живом токене 404
-      // здесь однозначен.
-      if (e.statusCode == 404) {
-        ConfirmedInviteCodes.forget(code);
-        return false;
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
+    String? groupId,
+    bool Function()? stillCurrent,
+  }) =>
+      _invites(stillCurrent).isMine(code, ownerUid: ownerUid, groupId: groupId);
 
-  Future<void> deleteInviteCode(String code) async {
-    if (code.isEmpty) return;
-    try {
-      final rec = await _pb
-          .collection('invite_codes')
-          .getFirstListItem(_pb.filter('code = {:c}', {'c': code}));
-      await _pb.collection('invite_codes').delete(rec.id);
-    } catch (_) {
-      // нет кода / уже удалён / гонка — некритично
-    }
-    ConfirmedInviteCodes.forget(code);
-  }
-
-  /// Сгенерировать уникальный код, зарегистрировать (owner_uid, опц. group_id),
-  /// удалить [oldCode]. Возвращает код или '' при ошибке (вызывающий — локальный
-  /// фолбэк).
   Future<String> generateInviteCode({
     required String ownerUid,
     String? groupId,
     String? oldCode,
-  }) async {
-    if (ownerUid.isEmpty) return '';
-    // Старый код сносим ТОЛЬКО после того, как новый лёг на сервер. Пока
-    // удаление шло первым, любой тяжёлый вечер оставлял человека вообще без
-    // кода: восемь попыток создания падали по таймауту, прежний код был уже
-    // стёрт, экран видел пустоту и запускал перевыпуск заново — «код
-    // генерируется бесконечно», а партнёру нечего вводить. В базе от этого
-    // осело 60 тысяч кодов на 26 тысяч владельцев.
-    var refreshedSession = false;
-    for (var attempt = 0; attempt < 8; attempt++) {
-      final code = _newCode();
-      // listRule invite_codes = owner-only (анти-enumeration) → этот pre-check
-      // видит лишь СВОИ коды; реальный страж коллизий — уникальный индекс на
-      // create. На провал create (коллизия/гонка) пробуем следующий код.
-      if (await lookupInviteCode(code) != null) continue;
-      try {
-        await _pb
-            .collection('invite_codes')
-            .create(
-              body: {
-                'code': code,
-                'owner_uid': ownerUid,
-                if (groupId != null && groupId.isNotEmpty) 'group_id': groupId,
-              },
-            );
-        ConfirmedInviteCodes.confirm(code, ownerUid: ownerUid);
-        if (oldCode != null && oldCode.isNotEmpty && oldCode != code) {
-          await deleteInviteCode(oldCode);
-        }
-        return code;
-      } catch (e) {
-        debugPrint(
-          'PbData.generateInviteCode attempt ${attempt + 1} failed: $e',
-        );
-        // ЧАСТАЯ ПРИЧИНА (подтверждено логами: auth='' на сервере): токен протух/
-        // не приложен → createRule `owner_uid = @request.auth.id` не проходит →
-        // 400 «create rule failure». Освежаем сессию ОДИН раз и продолжаем — тогда
-        // следующий create уйдёт с валидным токеном. Если токен мёртв (401 на
-        // refresh) — refresh молча упадёт, код не создастся, вызывающий покажет
-        // ошибку (а не фейковый локальный код).
-        if (!refreshedSession) {
-          refreshedSession = true;
-          try {
-            await _pb
-                .collection('users')
-                .authRefresh()
-                .timeout(const Duration(seconds: 8));
-          } catch (_) {}
-        }
-        continue;
-      }
-    }
-    return '';
-  }
+    bool Function()? stillCurrent,
+  }) => _invites(
+    stillCurrent,
+  ).create(ownerUid: ownerUid, groupId: groupId, oldCode: oldCode);
 
-  /// Приём кода → создать/войти/восстановить пару. Делегирует серверному хуку
-  /// `POST /api/invite/accept` (pb_hooks/invite.pb.js): он ищет код под $app
+  /// Приём кода → создать/войти/восстановить пару. Делегирует серверному маршруту
+  /// `POST /api/invite/accept`: он ищет код под $app
   /// (коды НЕ читаются клиентом кросс-юзерно — закрыт enumeration) и
   /// присоединяет к паре в обход ACL по членству (клиент не может дописать себя
   /// в чужую группу). Хук возвращает {success,message,pairId,restored} — группу
@@ -1255,56 +1141,53 @@ class PbDataService {
     required String myUid,
   }) async {
     code = code.toUpperCase().trim();
-    if (code.isEmpty) return {'success': false, 'message': 'Введите код'};
-    // Полумёртвая/протухшая сессия: authStore.record не восстановился или токен
-    // устал → myUid пуст, и запрос молча НЕ уходит на сервер (в логах PB ноль
-    // /api/invite/accept — код «всегда не найден», хотя маршрут жив). Освежаем
-    // сессию и достаём uid заново; если и после этого пусто — честно говорим, что
-    // сессия истекла, а не вводим в заблуждение «код не найден».
-    if (myUid.isEmpty) {
-      try {
-        await _pb
-            .collection('users')
-            .authRefresh()
-            .timeout(const Duration(seconds: 8));
-      } catch (_) {}
-      myUid = PocketBaseService().userId ?? '';
-    }
-    if (myUid.isEmpty) {
+    if (!isInviteCode(code)) {
       return {
         'success': false,
-        'message': 'Сессия истекла — войдите заново',
-        'authExpired': true,
+        'message': LocaleService.current.invalidCodeTryAgain,
       };
     }
+    final account = PocketBaseService();
+    bool current() =>
+        myUid.isNotEmpty && myUid == account.userId && account.isLoggedIn;
+    Map<String, dynamic> interrupted() {
+      // Отдельный маршрут или шлюз может отказать и при живом входе.
+      final failure = account.isLoggedIn
+          ? ForkFailure.unknown
+          : ForkFailure.session;
+      return {
+        'success': false,
+        'message': failure.text,
+        'failure': failure,
+        if (failure == ForkFailure.session) 'authExpired': true,
+      };
+    }
+
+    final client = _pb;
+    if (myUid.isEmpty && account.isLoggedIn) {
+      try {
+        await client.refreshSession();
+      } catch (_) {
+        return interrupted();
+      }
+      myUid = account.userId ?? '';
+    }
+    if (!current()) return interrupted();
     try {
-      Future<dynamic> send() =>
-          _pb.send('/api/invite/accept', method: 'POST', body: {'code': code});
+      Future<dynamic> send() => client
+          .send('/api/invite/accept', method: 'POST', body: {'code': code})
+          .timeout(const Duration(seconds: 15));
       dynamic resp;
       try {
         resp = await send();
       } on ClientException catch (e) {
-        // 401 от маршрута (`requireAuth`) значит протухший токен, а не плохой
-        // код: myUid лежит в памяти, поэтому проверка выше его не поймала, и
-        // человек видел «код не найден» при живом коде. Освежаем сессию и
-        // пробуем ещё раз — жалоба от @frizzovoi была ровно про это (в логах
-        // PB все обращения к /api/invite/accept за двое суток — 401).
         if (e.statusCode != 401) rethrow;
-        try {
-          await _pb
-              .collection('users')
-              .authRefresh()
-              .timeout(const Duration(seconds: 8));
-        } catch (_) {}
-        if ((PocketBaseService().userId ?? '').isEmpty) {
-          return {
-            'success': false,
-            'message': 'Сессия истекла — войдите заново',
-            'authExpired': true,
-          };
-        }
+        if (!current()) return interrupted();
+        await client.refreshSession(after401: true);
+        if (!current() || !client.authStore.isValid) return interrupted();
         resp = await send();
       }
+      if (!current()) return interrupted();
       final map = resp is Map
           ? Map<String, dynamic>.from(resp)
           : <String, dynamic>{};
@@ -1329,7 +1212,8 @@ class PbDataService {
           'message': 'Это код второго места — отправляем заявку',
         };
       }
-      final g = await _pb.collection('groups').getOne(pairId);
+      final g = await client.collection('groups').getOne(pairId);
+      if (!current()) return interrupted();
       return _acceptResult(
         g,
         myUid,
@@ -1338,13 +1222,7 @@ class PbDataService {
       );
     } on ClientException catch (e) {
       // Хук вернул 4xx (код не найден / свой код / занято) — текст в response.
-      if (e.statusCode == 401) {
-        return {
-          'success': false,
-          'message': 'Сессия истекла — войдите заново',
-          'authExpired': true,
-        };
-      }
+      if (e.statusCode == 401 || !current()) return interrupted();
       if (e.statusCode == 0 || e.statusCode >= 500 || e.statusCode == 429) {
         return {
           'success': false,
@@ -1353,10 +1231,10 @@ class PbDataService {
         };
       }
       final msg = (e.response['message'] ?? ForkFailure.of(e).text).toString();
-      debugPrint('PbData.acceptInviteCode hook ${e.statusCode}: $msg');
+      debugPrint('PbData.acceptInviteCode hook ${e.statusCode}');
       return {'success': false, 'message': msg};
     } catch (e) {
-      debugPrint('PbData.acceptInviteCode failed: $e');
+      debugPrint('PbData.acceptInviteCode failed: ${e.runtimeType}');
       return {
         'success': false,
         'message': ForkFailure.of(e).text,
@@ -1395,7 +1273,7 @@ class PbDataService {
     String id,
     Map<String, dynamic> data,
   ) async {
-    if (id.isEmpty) return false;
+    if (id.isEmpty || MemoryMediaRefs.local(data).isNotEmpty) return false;
     return _upsertById('memories', id, {
       'group_id': groupId,
       'type': data['type'],
@@ -2518,8 +2396,9 @@ class PbDataService {
   Future<bool> upsertWidget(
     String groupId,
     String uid,
-    Map<String, dynamic> d,
-  ) async {
+    Map<String, dynamic> d, {
+    bool Function()? active,
+  }) async {
     if (groupId.isEmpty || uid.isEmpty) return false;
     final body = widgetUpsertBody(groupId, uid, d);
     return _upsertByFilter(
@@ -2528,6 +2407,7 @@ class PbDataService {
       {'g': groupId, 'u': uid},
       body,
       op: 'upsertWidget',
+      active: active,
     );
   }
 

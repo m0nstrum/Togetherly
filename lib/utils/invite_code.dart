@@ -28,12 +28,11 @@ const _cyrillicLookalikes = <String, String>{
 };
 
 String normalizeInviteCode(String? raw) {
-  var s = (raw ?? '').toUpperCase().trim();
+  var s = (raw ?? '').split('#').first.split('?').first.toUpperCase().trim();
 
   // Ссылка-приглашение: и `https://host/invite/CODE`, и `loveapp://invite/CODE`.
   final marker = s.lastIndexOf('/INVITE/');
   if (marker != -1) s = s.substring(marker + '/INVITE/'.length);
-  s = s.split('?').first.split('#').first;
 
   final out = StringBuffer();
   for (final ch in s.split('')) {

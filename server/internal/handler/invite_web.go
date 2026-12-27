@@ -97,6 +97,8 @@ func InviteWeb(r *router.Router[*core.RequestEvent], p InvitePage) {
 		}
 	}
 	page := func(e *core.RequestEvent, code string) error {
+		e.Response.Header().Set("Referrer-Policy", "no-referrer")
+		e.Response.Header().Set("Cache-Control", "private, no-store")
 		deep := p.Scheme + "://invite"
 		name := ""
 		if code != "" {

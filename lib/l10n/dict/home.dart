@@ -1304,4 +1304,85 @@ const Map<String, Map<String, String>> homeStrings = {
     'fr': 'Vous pouvez offrir jusqu’à trois cadeaux par jour avec des pubs.',
     'de': 'Bis zu drei Geschenke am Tag per Werbung.',
   },
+  'quickMemoryOffline': {
+    'ru': 'Воспоминание на телефоне. Отправим, когда появится сеть.',
+    'en': 'Saved on this device. We’ll sync the memory when you’re online.',
+    'pt': 'Lembrança salva no celular. Vamos sincronizar quando a rede voltar.',
+    'it':
+        'Ricordo salvato sul telefono. Lo sincronizzeremo appena tornerai online.',
+    'es':
+        'Recuerdo guardado en el teléfono. Se sincronizará cuando tengas conexión.',
+    'fr':
+        'Souvenir enregistré sur le téléphone. Il sera synchronisé au retour de la connexion.',
+    'de':
+        'Auf dem Gerät gespeichert. Die Erinnerung wird synchronisiert, sobald du wieder online bist.',
+  },
+  'quickWidgetFailed': {
+    'ru': 'Не удалось обновить виджет.',
+    'en': 'The widget didn’t update.',
+    'pt': 'Não foi possível atualizar o widget.',
+    'it': 'Impossibile aggiornare il widget.',
+    'es': 'No se pudo actualizar el widget.',
+    'fr': 'Impossible de mettre à jour le widget.',
+    'de': 'Widget konnte nicht aktualisiert werden.',
+  },
+  'quickMemoryFailed': {
+    'ru': 'Не удалось добавить в воспоминания.',
+    'en': 'Couldn’t add to memories.',
+    'pt': 'Não foi possível adicionar às lembranças.',
+    'it': 'Impossibile aggiungere ai ricordi.',
+    'es': 'No se pudo añadir a los recuerdos.',
+    'fr': 'Impossible d’ajouter aux souvenirs.',
+    'de': 'Konnte nicht zu Erinnerungen hinzugefügt werden.',
+  },
+  'quickWidgetSent': {
+    'ru': 'Фото отправлено в виджет.',
+    'en': 'Photo sent to the widget.',
+    'pt': 'Foto enviada ao widget.',
+    'it': 'Foto inviata al widget.',
+    'es': 'Foto enviada al widget.',
+    'fr': 'Photo envoyée au widget.',
+    'de': 'Foto ans Widget gesendet.',
+  },
+  'memoryTargetChanged': {
+    'ru': 'Аккаунт или пара изменились. Откройте запись заново.',
+    'en': 'Account or pair changed. Reopen the memory.',
+    'pt': 'A conta ou o par mudou. Reabra a memória.',
+    'it': 'Account o coppia cambiati. Riapri il ricordo.',
+    'es': 'Cambió la cuenta o la pareja. Vuelve a abrir el recuerdo.',
+    'fr': 'Le compte ou le couple a changé. Rouvrez le souvenir.',
+    'de': 'Konto oder Paar geändert. Öffne die Erinnerung erneut.',
+  },
+  'memoryChangeFailed': {
+    'ru': 'Не удалось сохранить воспоминание. Попробуйте ещё раз.',
+    'en': 'Couldn’t save the memory. Try again.',
+    'pt': 'Não foi possível salvar a memória. Tente de novo.',
+    'it': 'Impossibile salvare il ricordo. Riprova.',
+    'es': 'No se pudo guardar el recuerdo. Inténtalo de nuevo.',
+    'fr': 'Impossible d’enregistrer le souvenir. Réessayez.',
+    'de': 'Die Erinnerung konnte nicht gespeichert werden. Versuche es erneut.',
+  },
+  'memoryOneVideo': {
+    'ru': 'В записи можно оставить одно видео. Удалите лишние долгим нажатием.',
+    'en': 'Keep one video per memory. Hold extra clips to remove them.',
+    'pt': 'Mantenha um vídeo por memória. Pressione os demais para remover.',
+    'it': 'Un solo video per ricordo. Tieni premuti gli altri per rimuoverli.',
+    'es': 'Un vídeo por recuerdo. Mantén pulsados los demás para quitarlos.',
+    'fr': 'Une vidéo par souvenir. Appuyez longuement pour retirer les autres.',
+    'de':
+        'Ein Video pro Erinnerung. Halte weitere Clips gedrückt, um sie zu entfernen.',
+  },
+  'memoryEditPhotosOnly': {
+    'ru':
+        'При редактировании можно добавить только фото. Выберите снимки без видео.',
+    'en': 'You can only add photos when editing. Select photos without video.',
+    'pt': 'Ao editar, adicione apenas fotos. Selecione fotos sem vídeos.',
+    'it':
+        'Quando modifichi, puoi aggiungere solo foto. Seleziona foto senza video.',
+    'es': 'Solo puedes añadir fotos al editar. Selecciona fotos sin vídeos.',
+    'fr':
+        'En mode édition, seules les photos peuvent être ajoutées. Sélectionnez des photos sans vidéo.',
+    'de':
+        'Beim Bearbeiten kannst du nur Fotos hinzufügen. Wähle Fotos ohne Videos.',
+  },
 };

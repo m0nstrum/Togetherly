@@ -18,16 +18,17 @@ bool canShowWidgetPhoto(Memory m, {DateTime? now}) =>
 /// ссылка даёт битую плитку вместо фотографии.
 List<MemoryPhoto> photosFromMemories(List<Memory> memories, {DateTime? now}) {
   final at = now ?? DateTime.now();
+  final seen = <String>{};
   final out = <MemoryPhoto>[];
   for (final m in memories) {
     if (!canShowWidgetPhoto(m, now: at)) continue;
     final caption = m.caption;
     final cover = m.imageUrl;
-    if (cover != null && cover.isNotEmpty) {
+    if (cover != null && cover.isNotEmpty && seen.add(cover)) {
       out.add((url: cover, caption: caption));
     }
     for (final u in m.imageUrls ?? const <String>[]) {
-      if (u.isEmpty || u == cover) continue;
+      if (u.isEmpty || !seen.add(u)) continue;
       out.add((url: u, caption: caption));
     }
   }

@@ -136,10 +136,17 @@ class ForkAppLock extends ChangeNotifier {
   Future<void> _load() async {
     try {
       final saved = await read();
-      final seconds = await readGrace();
-      grace = Duration(
-        seconds: graceChoices.any((d) => d.inSeconds == seconds) ? seconds : 0,
-      );
+      // An unreadable optional delay must not block a phone with the lock
+      // turned off. A configured lock still defaults to immediate protection.
+      try {
+        final seconds = await readGrace();
+        grace = graceChoices.firstWhere(
+          (d) => d.inSeconds == seconds,
+          orElse: () => Duration.zero,
+        );
+      } catch (_) {
+        grace = Duration.zero;
+      }
       if (saved) await platform.protect(true);
       enabled = saved;
       locked = saved;
@@ -189,8 +196,11 @@ class ForkAppLock extends ChangeNotifier {
     problem = null;
     notifyListeners();
     try {
-      if (enabled && value > grace && !await _authenticate(reason)) {
-        return false;
+      if (enabled && value > grace) {
+        if (!await _authenticate(reason)) return false;
+        // A successful PIN also unlocks the screen. Do this before awaiting
+        // storage so a subsequent real trip to the background still counts.
+        _acceptPrompt();
       }
       await writeGrace(value.inSeconds);
       grace = value;
@@ -212,6 +222,13 @@ class ForkAppLock extends ChangeNotifier {
     return platform.authenticate(reason);
   }
 
+  void _acceptPrompt() {
+    // Older Android opens a separate Activity for the device PIN. Keep
+    // the privacy cover until resumed, even when the result arrives first.
+    locked = false;
+    _hiddenAt = null;
+  }
+
   Future<bool> unlock(String reason) async {
     if (!ready || !enabled || busy) return false;
     busy = true;
@@ -219,9 +236,7 @@ class ForkAppLock extends ChangeNotifier {
     notifyListeners();
     try {
       if (!await _authenticate(reason)) return false;
-      locked = false;
-      // The system prompt itself may have sent the app to the background.
-      _hiddenAt = null;
+      _acceptPrompt();
       return true;
     } catch (_) {
       problem = ForkLockProblem.unavailable;

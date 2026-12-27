@@ -10,6 +10,8 @@ import '../services/offline/offline_reset.dart';
 import 'connection.dart';
 import 'waiting_cancel.dart';
 import '../fork/e2e/fork_e2e.dart';
+import '../services/locale_service.dart';
+import '../utils/invitation.dart';
 
 /// Индекс активной связи, приведённый к границам списка.
 ///
@@ -124,7 +126,12 @@ class ConnectionsManager extends ChangeNotifier {
     // Снимок: в теле есть await'ы (refreshPairStatus), во время которых
     // _connections может перестроиться.
     for (var connection in _connections.toList()) {
-      if (_loggedIn && connection.inviteCode.isEmpty && !connection.isSolo) {
+      // Свободная связь получает код при открытии приглашения. Старт,
+      // восстановление подписки и переход на главную не ждут этого запроса.
+      if (_loggedIn &&
+          connection.pairId.isNotEmpty &&
+          connection.inviteCode.isEmpty &&
+          !connection.isSolo) {
         await _ensureServerCode(connection);
       }
 
@@ -153,8 +160,12 @@ class ConnectionsManager extends ChangeNotifier {
   /// Works regardless of whether the active connection is already paired.
   /// Returns true on success.
   Future<bool> acceptCodeAndCreateGroup(String code) async {
-    code = code.toUpperCase().trim();
-    debugPrint('acceptCodeAndCreateGroup: code=$code');
+    final invite = Invitation.parse(code);
+    if (invite == null) {
+      lastAcceptMessage = LocaleService.current.invalidCodeTryAgain;
+      return false;
+    }
+    code = invite.code;
 
     // Check self-codes across ALL connections
     for (var c in _connections) {
@@ -167,10 +178,11 @@ class ConnectionsManager extends ChangeNotifier {
       }
     }
 
-    final result = await PbDataService().acceptInviteCode(code, myUid: _uid);
-    debugPrint(
-      'acceptCodeAndCreateGroup: result=${result['success']}, msg=${result['message']}',
-    );
+    final owner = _uid;
+    ForkE2E.rememberFragment(code, invite.fragment);
+    final result = await PbDataService().acceptInviteCode(code, myUid: owner);
+    if (owner.isNotEmpty && _uid != owner) return false;
+    debugPrint('acceptCodeAndCreateGroup: result=${result['success']}');
     lastAcceptMessage = result['message'] as String?;
 
     // Код второго места («он в армии»): вместо мгновенного входа — заявка,
@@ -178,6 +190,7 @@ class ConnectionsManager extends ChangeNotifier {
     // увёл бы чужого человека в чужую переписку.
     if (result['waiting'] == true) {
       final claim = await PbDataService().waitingClaim(code);
+      if (owner.isNotEmpty && _uid != owner) return false;
       if (claim == null) {
         lastAcceptMessage =
             PbDataService().lastWaitingError ?? 'Не удалось отправить заявку';
@@ -233,8 +246,6 @@ class ConnectionsManager extends ChangeNotifier {
       _connections.add(target);
     }
 
-    final oldInviteCode = target.inviteCode;
-
     // Apply data from result
     target.isPaired = true;
     target.pairId = pairId;
@@ -276,23 +287,19 @@ class ConnectionsManager extends ChangeNotifier {
           .toList();
     }
 
-    // Fresh group-tied invite code (replaces the used one).
-    final newCode = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: pairId,
-      oldCode: oldInviteCode.isNotEmpty ? oldInviteCode : null,
-    );
-    // Пусто при провале сервера — НЕ раздаём локальный код, которого нет в
-    // invite_codes (иначе третий участник получил бы «код не найден»). UI даст
-    // перевыпустить; серверный create само-лечит протухший токен.
-    target.inviteCode = newCode;
+    await target.replaceBoundCode();
+    if (target.pairId != pairId ||
+        !_connections.contains(target) ||
+        (owner.isNotEmpty && _uid != owner)) {
+      return false;
+    }
 
     _activeConnectionIndex = _indexOfOrKeep(target);
     target.startListening();
 
     await _saveLocal();
     notifyListeners();
-    debugPrint('acceptCodeAndCreateGroup: SUCCESS, paired=$pairId');
+    debugPrint('acceptCodeAndCreateGroup: success');
     return true;
   }
 
@@ -833,12 +840,7 @@ class ConnectionsManager extends ChangeNotifier {
   /// пустом). Пустой код экран подключения перевыпускает сам (`initState` →
   /// `regenerateCode`), и то же правило уже действует в `claimPair` и
   /// `acceptCodeAndCreateGroup`.
-  Future<void> _ensureServerCode(Connection c) async {
-    c.inviteCode = await PbDataService().generateInviteCode(
-      ownerUid: _uid,
-      groupId: c.pairId.isNotEmpty ? c.pairId : null,
-    );
-  }
+  Future<void> _ensureServerCode(Connection c) => c.regenerateCode();
 
   // ── Connection Management ──
   Future<Connection> _createNewConnection() async {

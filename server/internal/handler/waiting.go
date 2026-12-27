@@ -122,7 +122,7 @@ func Waiting(r *router.Router[*core.RequestEvent], svc *pairs.Service, now func(
 		uid := e.Auth.Id
 		code := strings.ToUpper(strings.TrimSpace(cast.ToString(body(e)["code"])))
 		deny := func(status int, msg, why string) error {
-			log.Warn("waiting claim: отказ", "why", why, "code", code, "uid", uid)
+			log.Warn("waiting claim: отказ", "why", why, "status", status)
 			return fail(e, status, msg)
 		}
 		if code == "" {
@@ -141,7 +141,7 @@ func Waiting(r *router.Router[*core.RequestEvent], svc *pairs.Service, now func(
 		}
 		mine, err := svc.GroupsOfUser(uid, true)
 		if err != nil {
-			return deny(http.StatusInternalServerError, "Не удалось отправить заявку", err.Error())
+			return deny(http.StatusInternalServerError, "Не удалось отправить заявку", "не удалось прочитать пары")
 		}
 		for _, m := range mine {
 			if m.Id != g.Id {
@@ -150,7 +150,7 @@ func Waiting(r *router.Router[*core.RequestEvent], svc *pairs.Service, now func(
 		}
 		myName, _ := profile(e, uid)
 		if err := write(e, g.Id, map[string]any{"claim_uid": uid, "claim_name": myName, "claim_at": now().UnixMilli()}); err != nil {
-			return deny(http.StatusInternalServerError, "Не удалось отправить заявку", err.Error())
+			return deny(http.StatusInternalServerError, "Не удалось отправить заявку", "не удалось сохранить заявку")
 		}
 		names := map[string]any{}
 		_ = g.UnmarshalJSONField("member_names", &names)

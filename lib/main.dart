@@ -109,7 +109,7 @@ Future<void> widgetPushRefresh() async {
     await HomeWidget.setAppGroupId('group.com.togetherly.love');
     // Сессия PocketBase лежит на диске: записи виджетов защищены, без токена
     // их не прочитать.
-    await PocketBaseService().init();
+    await PocketBaseService().init(background: true);
     final myUid = PocketBaseService().userId ?? '';
     final groupId =
         await HomeWidget.getWidgetData<String>('love_widget_group_id') ?? '';
@@ -153,7 +153,7 @@ Future<void> _homeWidgetBackgroundCallback(Uri? uri) async {
   // сервер и обновление счётчиков.
   if (host == 'miss') {
     try {
-      await PocketBaseService().init();
+      await PocketBaseService().init(background: true);
       final uid = PocketBaseService().userId ?? '';
       if (uid.isEmpty) return;
       final groupId =
@@ -185,7 +185,7 @@ Future<void> _homeWidgetBackgroundCallback(Uri? uri) async {
   // обновить рабочий стол сразу (`FcmService.kt`).
   if (host == 'refresh') {
     try {
-      await PocketBaseService().init();
+      await PocketBaseService().init(background: true);
       final myUid = PocketBaseService().userId ?? '';
       final groupId =
           await HomeWidget.getWidgetData<String>('love_widget_group_id') ?? '';
@@ -209,7 +209,7 @@ Future<void> _homeWidgetBackgroundCallback(Uri? uri) async {
   // текст — здесь только отправка партнёру.
   if (host == 'note') {
     try {
-      await PocketBaseService().init();
+      await PocketBaseService().init(background: true);
       if ((PocketBaseService().userId ?? '').isEmpty) return;
       final groupId =
           uri.queryParameters['group']?.trim() ??
@@ -232,7 +232,7 @@ Future<void> _homeWidgetBackgroundCallback(Uri? uri) async {
     try {
       final moodId = uri.queryParameters['id']?.trim() ?? '';
       if (moodId.isEmpty) return;
-      await PocketBaseService().init();
+      await PocketBaseService().init(background: true);
       if ((PocketBaseService().userId ?? '').isEmpty) return;
       final groupId =
           uri.queryParameters['group']?.trim() ??
@@ -381,43 +381,17 @@ void main() async {
     imagePickerImpl.useAndroidPhotoPicker = true;
   }
 
-  // PocketBase — поднимаем клиент и восстанавливаем сессию из SharedPreferences
-  // (миграция Firebase→PB). Сессия переживает перезапуск процесса. signInSilently
-  // лишь освежает токен, если он валиден. Firebase пока инициализируется рядом:
-  // остальные слои (данные/realtime/медиа/пуш) ещё на нём — его инициализацию,
-  // Crashlytics, Messaging и Supabase убираем ПОСЛЕДНИМ шагом cutover'а, когда
-  // все слои переведены (см. pocketbase/CUTOVER.md §1, §7).
+  // Поднимаем сохранённый вход до чтения кэша и запуска очередей.
   await PocketBaseService().init();
   // Keystore первой установки не стёрся — прошлый аккаунт не поднимаем.
   if (staleSession) PocketBaseService().signOut();
-  // Debug → Release переход: при апгрейде SharedPreferences НЕ очищаются,
-  // поэтому kInstallKey уже есть и выхода из аккаунта не происходит.
-  // Проверяем сразу после init клиента, до ensureOwner и очередей (аудит B-7).
-  // Если предыдущая сессия была debug, а текущая release — делаем signOut,
-  // чтобы стейт debug-тестирования не засорял production-окружение.
-  const kLastBuildMode = 'last_build_mode_v1';
-  final lastBuildMode = prefs.getString(kLastBuildMode) ?? '';
-  const currentBuildMode = kDebugMode ? 'debug' : 'release';
-  if (lastBuildMode == 'debug' && currentBuildMode == 'release') {
-    try {
-      if (PocketBaseService().isLoggedIn) {
-        PocketBaseService().signOut();
-      }
-    } catch (_) {}
-  }
-  await prefs.setString(kLastBuildMode, currentBuildMode);
-
   // Офлайн-фундамент: локальный кэш (sembast) + детектор связи. Открываем ДО
   // первых watch*, чтобы экраны читали из кэша мгновенно и работали офлайн.
   // fail-open: при ошибке открытия кэша приложение работает как раньше (онлайн).
   await LocalStore.instance.init();
   unawaited(ConnectivityService.instance.init());
-  // signInSilently освежает токен СЕТЕВЫМ запросом (authRefresh) — НЕ блокируем
-  // им холодный старт: токен уже восстановлен из SharedPreferences (init выше),
-  // запросы пойдут с ним сразу, а refresh идёт в фоне. Раньше старт висел на
-  // authRefresh, ожидая медленный/перегруженный сервер (на слабой связи — до
-  // таймаута), и UI не показывался даже при наличии локального кэша. userId ниже
-  // берётся из persisted-сессии, поэтому в готовности signInSilently не нуждается.
+  // Миграция или восстановление после перерыва идут в фоне.
+  // Обычный запуск со свежим токеном обходится без проверки на сервере.
   unawaited(
     PbAuthService().signInSilently().then((_) {
       // Не уложился в таймаут — сессия остаётся живой, но без записи профиля:
@@ -728,11 +702,27 @@ class _LoveAppState extends State<LoveApp> with WidgetsBindingObserver {
     );
   }
 
+  StreamSubscription<void>? _revocation;
+  StreamSubscription<bool>? _connectivity;
+
   @override
   void initState() {
     super.initState();
     // Наблюдатель ОС-яркости: в режиме «система» тема идёт за темой телефона.
     WidgetsBinding.instance.addObserver(this);
+    _connectivity = ConnectivityService.instance.onOnlineChanged.listen((
+      online,
+    ) {
+      if (online) unawaited(PbAuthService().signInSilently());
+    });
+    _revocation = PocketBaseService().onRevoked.listen((_) {
+      if (!mounted || PocketBaseService().isLoggedIn) return;
+      if (_loading || _forceUpdate) return;
+      LoveApp.rootNavigatorKey.currentState?.pushAndRemoveUntil<void>(
+        MaterialPageRoute(builder: (_) => _buildInitialScreen()),
+        (_) => false,
+      );
+    });
     _init();
     // Шаги старта, открывающие системные окна, ждут первого кадра — раньше
     // сцены нет и окно показать некому.
@@ -751,6 +741,8 @@ class _LoveAppState extends State<LoveApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _connectivity?.cancel();
+    _revocation?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -976,19 +968,8 @@ class _LoveAppState extends State<LoveApp> with WidgetsBindingObserver {
     }
     // 2. Профиль есть локально.
     if (_userData.isRegistered) {
-      // PB-сессия восстановлена в main()/_init() через signInSilently().
-      // Если она НЕвалидна (токен протух за 5 дней, потерян, или не долетел до
-      // клиента при OAuth-входе) — Home показывать НЕЛЬЗЯ: он будет молча
-      // сломан (groups GET → 404 по viewRule, coins → 401, таймер 00:00, синка
-      // с партнёром нет — всё уходит с пустым auth-токеном). Тихого
-      // восстановления нет (OAuth требует участия пользователя), поэтому мягко
-      // ведём на перелогин. LoginScreen.register(isReturningUser: true) НЕ
-      // стирает локальный профиль/группу/таймеры — после входа возвращает на
-      // Home уже с валидной сессией, и синк сразу оживает.
-      //
-      // Офлайн не страдает: isLoggedIn = локальная проверка exp JWT, поэтому при
-      // живом (непротухшем) токене без сети остаёмся на Home; на перелогин ведём
-      // только когда токен реально мёртв и Home всё равно работать не будет.
+      // После перерыва сначала показываем локальный профиль. Повторный
+      // вход нужен только без сессии или после подтверждённого отзыва.
       if (!PocketBaseService().isLoggedIn) {
         // fork (UX A13): вернувшемуся — почему он снова на входе.
         return ForkSessionNote(child: LoginScreen(userData: _userData));

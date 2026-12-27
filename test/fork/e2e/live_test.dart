@@ -13,6 +13,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:love_app/fork/e2e/backup.dart';
 import 'package:love_app/fork/e2e/crypto.dart';
 import 'package:love_app/fork/e2e/device_link.dart';
@@ -23,12 +24,98 @@ import 'package:love_app/fork/e2e/media_proxy.dart';
 import 'package:love_app/fork/e2e/http_client.dart';
 import 'package:love_app/fork/e2e/pb_backend.dart';
 import 'package:love_app/fork/e2e/record_codec.dart';
+import 'package:love_app/fork/secure_auth_store.dart';
+import 'package:love_app/services/device_session.dart';
 import 'package:love_app/services/offline/pb_id.dart';
+import 'package:love_app/services/invite_registry.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pocketbase/pocketbase.dart';
 
 void main() {
   final env = Platform.environment;
   final base = env['SMOKE_BASE_URL'];
+
+  test(
+    'вход на устройстве переживает истечение JWT, выход отзывает ключ',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final store = await ForkSecureAuthStore.open('session', server: base!);
+      final pb = DevicePocketBase(base, store: store, onRevoked: store.clear);
+      final uid = env['SMOKE_AID']!;
+      store.save(env['SMOKE_ATOK']!, RecordModel.fromJson({'id': uid}));
+      await pb.refreshSession();
+      expect(pb.remembered, true);
+      final key = store.deviceKey;
+      // Без пригодного JWT первый запрос должен восстановить вход.
+      store.saveSession('expired', store.record, key);
+      final group = await pb.collection('groups').getOne(env['SMOKE_PAIR']!);
+      expect(group.id, env['SMOKE_PAIR']);
+      expect(store.record!.id, uid);
+      expect(store.isValid, true);
+      await pb.forget();
+      await expectLater(pb.refreshSession(), throwsA(isA<ClientException>()));
+      expect(store.token, isEmpty);
+    },
+    skip: base == null,
+  );
+
+  test('приглашение после перерыва, коллизия и замена в своей паре', () async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    final store = await ForkSecureAuthStore.open('invite', server: base!);
+    final pb = DevicePocketBase(base, store: store, onRevoked: store.clear);
+    final uid = env['SMOKE_AID']!;
+    final group = env['SMOKE_PAIR']!;
+    store.save(env['SMOKE_ATOK']!, RecordModel.fromJson({'id': uid}));
+    await pb.refreshSession();
+    final registry = InviteRegistry(pb, () => store.record?.id);
+    try {
+      final first = await registry.create(ownerUid: uid, groupId: group);
+      expect(first, hasLength(6));
+      store.saveSession('expired', store.record, store.deviceKey);
+      expect(
+        await registry.isMine(first, ownerUid: uid, groupId: group),
+        isTrue,
+      );
+      expect(store.isValid, isTrue);
+      // Вторая вставка с тем же кодом обязана попасть в уникальный индекс.
+      var tries = 0;
+      final repeat = InviteRegistry(
+        pb,
+        () => store.record?.id,
+        next: () =>
+            ++tries == 1 ? first : (first == 'HZ3456' ? 'HT3456' : 'HZ3456'),
+      );
+      final other = await repeat.create(ownerUid: uid, groupId: group);
+      expect(tries, 2);
+      expect(other, hasLength(6));
+      expect(other, isNot(first));
+      final fresh = await registry.create(
+        ownerUid: uid,
+        groupId: group,
+        oldCode: first,
+      );
+      expect(fresh, hasLength(6));
+      expect(
+        await registry.isMine(first, ownerUid: uid, groupId: group),
+        isFalse,
+      );
+      final partner = PocketBase(base)
+        ..authStore.save(env['SMOKE_BTOK']!, null);
+      final result = await partner.send<Map<String, dynamic>>(
+        '/api/invite/accept',
+        method: 'POST',
+        body: {'code': fresh},
+      );
+      expect(result['success'], isTrue);
+      expect(result['pairId'], group);
+      await registry.delete(other);
+      await registry.delete(fresh);
+    } finally {
+      await pb.forget();
+    }
+  }, skip: base == null);
 
   test(
     'две установки получают общий ключ пары через сервер; сверка эмодзи; бэкап',

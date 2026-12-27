@@ -9,8 +9,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:pocketbase/pocketbase.dart';
 
+import '../models/invite_code_state.dart';
 import 'centrifugo_service.dart';
 import 'widget_owner.dart';
+import 'device_session.dart';
+import '../fork/ui/session_note.dart';
 import 'pb_data_service.dart';
 import '../fork/config/endpoints.dart';
 import '../fork/e2e/fork_e2e.dart';
@@ -21,8 +24,7 @@ import '../fork/secure_auth_store.dart';
 /// на VPS (миграция Firebase→PocketBase, Этап 6).
 ///
 /// Никакого Firebase: данные/auth/realtime/медиа идут через этот клиент.
-/// Сессия (token + запись юзера) сохраняется в SharedPreferences через
-/// [AsyncAuthStore], поэтому вход переживает перезапуск процесса.
+/// Сессию и ключ устройства хранит Keystore/Keychain.
 class PocketBaseService {
   PocketBaseService._();
   static final PocketBaseService instance = PocketBaseService._();
@@ -48,16 +50,29 @@ class PocketBaseService {
     return c;
   }
 
-  /// Поднимает клиент и восстанавливает сессию из SharedPreferences.
+  /// Поднимает клиент и восстанавливает сессию из Keystore/Keychain.
   /// Идемпотентно — повторные вызовы игнорируются.
-  Future<void> init() async {
+  Future<void> init({bool background = false}) async {
     if (_initialized) return;
     // fork: сессия в Keystore, а не в SharedPreferences (lib/fork/secure_auth_store.dart).
-    final authStore = await ForkSecureAuthStore.open(_authPrefsKey);
+    final authStore = await ForkSecureAuthStore.open(
+      _authPrefsKey,
+      server: baseUrl,
+      background: background,
+    );
 
-    _pb = PocketBase(
+    _pb = DevicePocketBase(
       baseUrl,
-      authStore: authStore,
+      store: authStore,
+      onRevoked: () {
+        if (background) {
+          authStore.clear();
+          return;
+        }
+        unawaited(ForkSessionEnd.revoked());
+        signOut(revoke: false);
+        _revoked.add(null);
+      },
       httpClientFactory: ForkE2E.httpClient, // fork: шифрование полей (S9)
     );
     _initialized = true;
@@ -87,8 +102,16 @@ class PocketBaseService {
     _initialized = true;
   }
 
-  /// Есть ли валидная сессия.
-  bool get isLoggedIn => _pb?.authStore.isValid ?? false;
+  final _revoked = StreamController<void>.broadcast();
+  Stream<void> get onRevoked => _revoked.stream;
+
+  /// Для локального профиля достаточно сохранённого входа. За токен
+  /// сетевого запроса отвечает DevicePocketBase.
+  bool get isLoggedIn {
+    final client = _pb;
+    if (client is DevicePocketBase && client.remembered) return true;
+    return client?.authStore.isValid ?? false;
+  }
 
   /// id текущего юзера = канонический идентификатор в данных (`author_uid`,
   /// `user_uid`, `members[]` ссылаются на него строкой). У мигрированных юзеров
@@ -157,11 +180,14 @@ class PocketBaseService {
       ) ??
       const Stream<String?>.empty();
 
-  /// Сбрасывает сессию (выход). Чистит и persisted-копию (через AsyncAuthStore)
+  /// Сбрасывает сессию (выход). Чистит и persisted-копию (через DeviceAuthStore)
   /// и рвёт WebSocket-соединение Centrifugo (иначе оно бы зациклилось на
   /// рефреше токена с 401 после очистки сессии).
-  void signOut() {
+  void signOut({bool revoke = true}) {
+    final client = _pb;
+    if (revoke && client is DevicePocketBase) unawaited(client.forget());
     // fork: invalidate producers before clearing credentials or switching account.
+    ConfirmedInviteCodes.clear();
     ForkPushToken.resetRegistration();
     ForkBattery.instance.stop();
     LiveLocationService.instance.stopForLogout();
