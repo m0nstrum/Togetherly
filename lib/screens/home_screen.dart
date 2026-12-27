@@ -1664,6 +1664,14 @@ class _HomeScreenState extends State<HomeScreen> {
           theme: _t,
           userData: widget.userData,
           timerService: _timerService,
+          onMissYou: _openMissYouFromTile,
+          onWishes: _wishesEnabled ? _openWishes : null,
+          onTouch: () => ForkTouchScreen.open(
+            context,
+            groupId: _pairData.pairId,
+            myUid: PocketBaseService().userId ?? '',
+            partnerUid: _pairData.partnerUid,
+          ),
         );
       case 3:
         return _buildProfileTab();

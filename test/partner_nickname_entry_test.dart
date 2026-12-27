@@ -1,48 +1,83 @@
-import 'dart:io';
-
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:love_app/services/locale_service.dart';
+import 'package:love_app/services/nickname_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-/// Сторож своей подписи для партнёра.
-///
-/// Подпись сама по себе никуда не девалась — `NicknameService` на месте, диалог
-/// тоже. Пропала кнопка: она жила в карточке участников, а редизайн убрал эту
-/// карточку с экрана. Метод остался в файле, анализатор пометил его как
-/// неиспользуемый, и функция тихо исчезла из приложения — «она раньше была, но
-/// при редизайне исправили».
-///
-/// Поэтому проверяем не наличие кода, а наличие ПУТИ к нему: плитка с именем
-/// показывается на экране пары, и в ней должна быть кнопка подписи.
+import 'support/connection_fixture.dart';
+import 'support/mobile_preview.dart';
+
+/// Регрессия: раньше диалог подписи оставался в коде, но исчезала кнопка.
+/// Проверяем полный путь от карандаша рядом с именем до сохранённой подписи.
 void main() {
-  final source = File(
-    'lib/screens/connect_partner_screen.dart',
-  ).readAsStringSync();
-
-  test('плитка имени показывается на экране пары', () {
-    expect(
-      source,
-      contains('_nameTile(cs, title, partner?.uid)'),
-      reason: 'плитку переименовали или убрали — обновите сторожа',
-    );
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(loadMobileFonts);
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await LocaleService.instance.setLanguage(AppLanguage.ru);
+    await NicknameService.instance.clear('member-first');
   });
+  testWidgets(
+    'tap the edit icon, save a nickname for this member and keep the original',
+    (tester) async {
+      final hub = ConnectionFixture(tester);
+      await hub.show();
+      await hub.tap(find.byTooltip(LocaleService.current.renamePartner));
+      await tester.enterText(find.byType(TextField), 'Солнце');
+      await hub.tap(find.text(LocaleService.current.save));
+      expect(hub.pair.names, {'member-first': 'Солнце'});
+      expect(hub.pair.partnerName, 'Маша');
+      expect(find.text('Солнце'), findsOneWidget);
+    },
+  );
 
-  test('из плитки имени можно открыть подпись', () {
-    final start = source.indexOf('Widget _nameTile(');
-    expect(start, isNot(-1));
-    final end = source.indexOf('Widget _chipTile(', start);
-    final tile = source.substring(start, end == -1 ? source.length : end);
-
-    expect(
-      tile,
-      contains('_renamePartnerByUid'),
-      reason: 'без кнопки подпись становится недостижимой',
-    );
+  testWidgets('a draft stays local when the active partner changes', (
+    tester,
+  ) async {
+    final hub = ConnectionFixture(tester);
+    await hub.show();
+    await hub.tap(find.byTooltip(LocaleService.current.renamePartner));
+    await tester.enterText(find.byType(TextField), 'Солнце');
+    await hub.pair.manager.switchToConnection(2);
+    await tester.pumpAndSettle();
+    await hub.tap(find.text(LocaleService.current.save));
+    expect(hub.pair.names, isEmpty);
+    expect(find.text('Кирилл'), findsOneWidget);
   });
+  testWidgets(
+    'a large keyboard leaves the nickname and cancel action reachable',
+    (tester) async {
+      final hub = ConnectionFixture(
+        tester,
+        size: const Size(320, 640),
+        scale: 1.5,
+        dark: true,
+      );
+      await hub.show();
+      await hub.tap(find.byTooltip(LocaleService.current.renamePartner));
+      await tester.enterText(find.byType(TextField), 'Солнце');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 520);
+      await tester.pumpAndSettle();
+      await hub.tap(find.text(LocaleService.current.cancel));
+      expect(hub.pair.names, isEmpty);
+    },
+  );
 
-  test('диалог подписи сохраняет её человеку', () {
-    expect(
-      source,
-      contains('pair.setNickname('),
-      reason: 'подпись должна сохраняться, а не только показываться',
-    );
+  testWidgets('restore the original name after giving the partner a nickname', (
+    tester,
+  ) async {
+    final hub = ConnectionFixture(tester);
+    await hub.show();
+    await hub.tap(find.byTooltip(LocaleService.current.renamePartner));
+    await tester.enterText(find.byType(TextField), 'Солнце');
+    await hub.tap(find.text(LocaleService.current.save));
+    expect(find.text('Солнце'), findsOneWidget);
+    await hub.tap(find.byTooltip(LocaleService.current.renamePartner));
+    await hub.tap(find.text('Вернуть имя партнёра'));
+    expect(hub.pair.names, isEmpty);
+    expect(find.text('Маша'), findsOneWidget);
+    expect(NicknameService.instance.get('member-first'), isEmpty);
+    await hub.tap(find.byKey(const ValueKey('connection-picker')));
+    expect(find.text('Солнце'), findsNothing);
   });
 }

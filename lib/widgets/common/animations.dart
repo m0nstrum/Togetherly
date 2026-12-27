@@ -570,6 +570,7 @@ class _NavBarItemState extends State<NavBarItem>
                       AnimatedDefaultTextStyle(
                         duration: Motion.medium1,
                         style: TextStyle(
+                          fontFamily: 'Onest',
                           fontSize: 10,
                           fontWeight: widget.isActive
                               ? FontWeight.w700
@@ -629,7 +630,7 @@ class _SvgIconBuilder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Replace currentColor with the actual color in hex format
-    String colorHex = color.value.toRadixString(16).padLeft(8, '0');
+    String colorHex = color.toARGB32().toRadixString(16).padLeft(8, '0');
     colorHex = '#${colorHex.substring(2)}'; // Remove alpha, keep RGB
 
     final modifiedSvg = svgString.replaceAll('currentColor', colorHex);

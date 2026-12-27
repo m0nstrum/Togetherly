@@ -29,8 +29,8 @@ void main() {
     expect(src, contains('if (!done) _showSnack(_unpairFailed);'));
     expect(
       src,
-      contains(
-        'if (!ok) {\n                        _showSnack(_unpairFailed);',
+      matches(
+        RegExp(r'if \(!ok\)\s*\{\s*_showSnack\(_unpairFailed\);\s*return;'),
       ),
     );
     final mgr = File('lib/models/connections_manager.dart').readAsStringSync();

@@ -40,11 +40,11 @@ class AvatarFrames extends ChangeNotifier {
 
   /// Рамка человека [uid] или null. Для чужого uid при необходимости
   /// запускает фоновый запрос карточки.
-  String? frameOf(String uid) {
+  String? frameOf(String uid, {bool refresh = true}) {
     if (uid.isEmpty) return null;
     if (uid == PocketBaseService().userId) return _mine;
     _ensureLoaded();
-    _maybeFetch(uid);
+    if (refresh) _maybeFetch(uid);
     final v = _others[uid];
     return (v == null || v.isEmpty) ? null : v;
   }

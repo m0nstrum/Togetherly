@@ -51,7 +51,26 @@ abstract final class AppDialog {
                 const SizedBox(height: 14),
               ],
               if (title != null) ...[
-                Text(title, style: _titleStyle(cs)),
+                if (destructive)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: AppFonts.onest(
+                            size: 19,
+                            weight: 750,
+                            color: cs.onSurface,
+                            height: 1.18,
+                          ),
+                        ),
+                      ),
+                      CloseButton(onPressed: () => Navigator.pop(ctx, false)),
+                    ],
+                  )
+                else
+                  Text(title, style: _titleStyle(cs)),
                 const SizedBox(height: 8),
               ],
               Text(
@@ -142,12 +161,14 @@ abstract final class AppDialog {
   ///
   /// Возвращает введённую строку или null, если отменили. Пустую строку не
   /// отдаёт — кнопка подтверждения на ней просто не срабатывает.
+  /// При заданном [resetLabel] отдельная кнопка сброса возвращает пустую строку.
   static Future<String?> prompt(
     BuildContext context, {
     required String title,
     String? label,
     String? hint,
     String initial = '',
+    String? resetLabel,
     String? confirmLabel,
     String? cancelLabel,
     int maxLength = 60,
@@ -231,6 +252,11 @@ abstract final class AppDialog {
                       ),
                     ),
                   ),
+                  if (resetLabel != null && initial.isNotEmpty)
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, ''),
+                      child: Text(resetLabel),
+                    ),
                   const SizedBox(height: 18),
                   _actions(
                     cancel: _flatButton(

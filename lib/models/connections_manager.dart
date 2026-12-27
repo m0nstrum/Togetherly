@@ -478,12 +478,16 @@ class ConnectionsManager extends ChangeNotifier {
   /// Проверить, не приняли ли нашу заявку. Экран ожидания зовёт это по таймеру:
   /// пока заявку не подтвердили, группа нам не видна и realtime по ней молчит.
   Future<String> checkWaitingClaim() async {
-    if (lastAcceptWaitingCode.isEmpty) return 'none';
-    final res = await PbDataService().waitingState(lastAcceptWaitingCode);
+    final code = lastAcceptWaitingCode;
+    if (code.isEmpty || !lastAcceptWaiting) return 'none';
+    final res = await PbDataService().waitingState(code);
+    if (!lastAcceptWaiting || code != lastAcceptWaitingCode) return 'none';
     final status = (res['status'] ?? 'none').toString();
     if (status == 'approved') {
       final pid = (res['pairId'] ?? '').toString();
-      if (pid.isNotEmpty) await _adoptPair(pid);
+      if (pid.isEmpty) return 'none';
+      await _adoptPair(pid);
+      if (code != lastAcceptWaitingCode) return 'none';
       lastAcceptWaiting = false;
       lastAcceptWaitingCode = '';
       notifyListeners();
@@ -983,8 +987,9 @@ class ConnectionsManager extends ChangeNotifier {
   /// успели убрать. Класть −1 в активный индекс нельзя — на нём падает всё,
   /// что обращается к списку по этому индексу.
   int _indexOfOrKeep(Connection? target) {
-    if (target == null)
+    if (target == null) {
       return clampedActiveIndex(_activeConnectionIndex, _connections.length);
+    }
     final found = _connections.indexOf(target);
     if (found >= 0) return found;
     return clampedActiveIndex(_activeConnectionIndex, _connections.length);

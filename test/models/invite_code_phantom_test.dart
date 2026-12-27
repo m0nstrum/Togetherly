@@ -164,14 +164,20 @@ void main() {
         'lib/screens/connect_partner_screen.dart',
       ).readAsStringSync();
       for (final sig in const [
-        'void _handleCopy()',
+        'Future<void> _handleCopy()',
         'Future<void> _handleShare()',
         'Widget _heroCode(',
         'Widget _actionsRow(',
         'void _showQRDialog()',
       ]) {
-        final end = src.indexOf('\n  }\n', src.indexOf(sig));
-        final body = src.substring(src.indexOf(sig), end);
+        final start = src.indexOf(sig);
+        expect(
+          start,
+          greaterThanOrEqualTo(0),
+          reason: 'Не нашли $sig в экране связи',
+        );
+        final end = src.indexOf('\n  }\n', start);
+        final body = src.substring(start, end);
         expect(
           body.contains('pair.inviteCode'),
           isFalse,

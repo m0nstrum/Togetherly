@@ -114,8 +114,8 @@ class AvatarWidget extends StatelessWidget {
               // сплющенным — лицо на аватаре становилось шире, чем на самом
               // фото. Вторую сторону досчитает сам декодер, пропорции целы.
               memCacheWidth: (size * 2).toInt(),
-              placeholder: (_, __) => _placeholder(),
-              errorWidget: (_, __, ___) => _placeholder(),
+              placeholder: (_, _) => _placeholder(),
+              errorWidget: (_, _, _) => _placeholder(),
             )
           : _placeholder(),
     );
@@ -133,11 +133,16 @@ class FramedAvatar extends StatelessWidget {
     required this.size,
     required this.child,
     this.frame,
+    this.refreshFrame = true,
   });
 
   final String uid;
   final double size;
   final Widget child;
+
+  /// Экран, уже загружающий карточку партнёра ради значка, сам обновит
+  /// реестр. Пока он получает ответ, достаточно закэшированной рамки.
+  final bool refreshFrame;
 
   /// Показать эту рамку вместо надетой — примерка в магазине.
   final String? frame;
@@ -147,7 +152,8 @@ class FramedAvatar extends StatelessWidget {
     return ListenableBuilder(
       listenable: AvatarFrames.instance,
       builder: (context, _) {
-        final key = frame ?? AvatarFrames.instance.frameOf(uid);
+        final key =
+            frame ?? AvatarFrames.instance.frameOf(uid, refresh: refreshFrame);
         if (key == null || key.isEmpty) return child;
         return SizedBox.square(
           dimension: size,

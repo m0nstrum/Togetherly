@@ -7,7 +7,9 @@ import '../widgets/common/app_dialog.dart';
 import '../widgets/storage_image.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:qr_flutter/qr_flutter.dart';
+import '../widgets/invite_code_formatter.dart';
+import '../utils/invitation.dart';
+import 'connect_partner_screen/invitation_view.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:share_plus/share_plus.dart';
 import '../utils/share_origin.dart';
@@ -15,27 +17,25 @@ import '../models/pair_data.dart';
 import '../models/connection.dart';
 import '../models/profile_icon.dart';
 import '../models/user_data.dart';
-import '../services/chat_service.dart';
 import '../services/deep_link_service.dart';
 import '../widgets/qr/qr_viewfinder.dart';
 import '../widgets/waiting/waiting_card.dart';
 import '../widgets/waiting/waiting_setup_sheet.dart';
-import '../services/pb_data_service.dart';
 import '../services/pb_auth_service.dart';
-import '../services/presence_service.dart';
 import '../services/locale_service.dart';
 import '../services/nickname_service.dart';
 import '../services/timer_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/profile_theme.dart';
 import '../widgets/connect_expressive.dart';
-import 'package:material3_expressive_loading_indicator/material3_expressive_loading_indicator.dart';
 import 'chat_screen.dart';
+import 'connect_partner_screen/connected_view.dart';
+import 'connect_partner_screen/connection_bar.dart';
+import '../theme/fonts.dart';
+import '../theme/motion.dart';
 import 'login_screen.dart';
 import 'home/widgets/relationship_type_dialog.dart';
 import '../widgets/app_sheet.dart';
-import '../models/widget_data.dart';
-import '../widgets/common/plus_badge.dart';
 import '../widgets/common/stable_stream_builder.dart';
 import '../widgets/unfold/unfold_route.dart';
 import '../utils/invite_code.dart';
@@ -51,12 +51,18 @@ class ConnectPartnerScreen extends StatefulWidget {
   // таймера — тот же источник, что виджет и колесо (TimerService не синглтон,
   // свой new даёт пустой инстанс → 0/фолбэк).
   final TimerService? timerService;
+  final VoidCallback? onMissYou, onTouch, onWishes;
+  final ConnectionSignals signals;
   const ConnectPartnerScreen({
     super.key,
     required this.pairData,
     required this.theme,
     this.userData,
     this.timerService,
+    this.onMissYou,
+    this.onTouch,
+    this.onWishes,
+    this.signals = const ConnectionSignals(),
   });
 
   @override
@@ -64,53 +70,39 @@ class ConnectPartnerScreen extends StatefulWidget {
 }
 
 class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
-    with SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver {
   Color get primary => widget.theme.primary;
   Color get primaryLight => widget.theme.primaryLight;
   final _codeController = TextEditingController();
+  final _formatter = InviteCodeFormatter();
   bool _showCodeInput = false;
-  bool _codeError = false;
+  String? _codeError;
   // Re-entrancy guard: без него быстрый повторный тап по варианту в диалоге
   // «создать подключение» плодил по несколько пустых подключений (сетевой
   // await генерации кода держал диалог открытым).
   bool _creatingConnection = false;
-  // Идёт генерация нового кода (крутим лоадер + цикл «дешифратора»).
+  // Пока на сервере меняется код, прежним уже нельзя делиться.
   bool _generating = false;
   // Приём кода уже в работе — второй запрос тем же кодом не отправляем.
   bool _submitting = false;
   // Копировать → галочка на ~1.3с.
   bool _copied = false;
-  // Направление свайпа карусели (для slide-перехода активной группы).
-  int _carDir = 1;
+  bool _switching = false;
+  bool _disconnecting = false;
   // Выбранная форма аватарки на партнёра (локально; тап меняет, морф анимирует).
   Map<String, int> _shapeIdx = {};
-  late AnimationController _pulseController;
   StreamSubscription? _deepLinkSub;
 
   /// Опрос статуса заявки на второе место (пока её не подтвердили).
   Timer? _approvalTimer;
-
-  // Онлайн-статус партнёра — живой PB-презенс (heartbeat+TTL). Бейдж — разовая
-  // загрузка из профиля (дедуп по _badgeLoadedUids).
-  final Map<String, bool> _partnerOnlineStatus = {};
-
-  /// Есть ли у участника Togetherly+. Берём из его карточки `widget_data`:
-  /// правила `users` чужую запись не отдают, а флаг туда проставляет сервер
-  /// (`widget_plus.pb.js`), поэтому подделать значок нельзя.
-  final Map<String, bool> _partnerPlus = {};
-  final Set<String> _plusLoadedUids = {};
-  final Map<String, String?> _partnerBadges = {};
-  final Map<String, StreamSubscription<bool>> _presenceSubs = {};
-  final Set<String> _badgeLoadedUids = {};
+  bool _pollingApproval = false;
+  final _invitationScroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadShapes();
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 2),
-    )..repeat(reverse: true);
 
     _deepLinkSub = DeepLinkService().inviteCodeStream.listen((code) {
       if (mounted) {
@@ -118,6 +110,7 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
         // открытие вкладки приняло бы тот же код второй раз.
         DeepLinkService().consumePendingInviteCode();
         // acceptCode handles creating/joining group automatically
+        _formatter.clear();
         _codeController.text = code;
         _showCodeInput = true;
         setState(() {});
@@ -131,6 +124,7 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
       if (!mounted) return;
       final buffered = DeepLinkService().consumePendingInviteCode();
       if (buffered != null && buffered.isNotEmpty) {
+        _formatter.clear();
         _codeController.text = buffered;
         _showCodeInput = true;
         setState(() {});
@@ -138,95 +132,31 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
       }
     });
 
-    // Подписываемся на присутствие партнёров
-    _subscribeToPartnerPresence();
-    // Переподписываемся при изменении состава группы
     widget.pairData.addListener(_onPairDataChanged);
-
-    // Пустой код перевыпускаем (генерация не удалась при запуске без сети), а
-    // непустой сверяем с сервером. Сборки до 24 июля рисовали код на устройстве
-    // сами, когда сервер молчал: на экране он выглядит живым, а партнёру
-    // отвечает «Код не найден», и понять это со стороны невозможно.
-    if (!widget.pairData.isPaired) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        // Код на экране появится только после ответа сервера (см.
-        // `_shownCode`), поэтому по завершении перерисовываемся сами.
-        final check = widget.pairData.inviteCode.isEmpty
-            ? widget.pairData.regenerateCode()
-            : widget.pairData.ensureInviteCodeIsReal();
-        check.then((_) {
-          if (mounted) setState(() {});
-        });
-      });
-    }
   }
 
   void _onPairDataChanged() {
-    _subscribeToPartnerPresence();
+    if (mounted) setState(() {});
   }
 
-  void _subscribeToPartnerPresence() {
-    final partners = widget.pairData.partners;
-    final newUids = partners.map((p) => p.uid).toSet();
-
-    // Чистим состояние для вышедших участников.
-    final removed = _presenceSubs.keys.toSet().difference(newUids);
-    for (final uid in removed) {
-      _presenceSubs.remove(uid)?.cancel();
-      _badgeLoadedUids.remove(uid);
-      _partnerOnlineStatus.remove(uid);
-      _partnerBadges.remove(uid);
-      _plusLoadedUids.remove(uid);
-      _partnerPlus.remove(uid);
-    }
-
-    for (final member in partners) {
-      if (member.uid.isEmpty) continue;
-      // Онлайн-статус — живой PB-презенс (heartbeat+TTL).
-      if (!_presenceSubs.containsKey(member.uid)) {
-        _presenceSubs[member.uid] = PresenceService()
-            .watchOnline(member.uid)
-            .listen((online) {
-              if (mounted) {
-                setState(() => _partnerOnlineStatus[member.uid] = online);
-              }
-            });
-      }
-      // Togetherly+ — разово из карточки виджета партнёра.
-      if (!_plusLoadedUids.contains(member.uid)) {
-        _plusLoadedUids.add(member.uid);
-        PbDataService().loadWidget(widget.pairData.pairId, member.uid).then((
-          rec,
-        ) {
-          if (!mounted || rec == null) return;
-          final has = WidgetData.fromPb(rec).plus;
-          if (has) setState(() => _partnerPlus[member.uid] = true);
-        });
-      }
-      // Бейдж — разово из профиля PB.
-      if (!_badgeLoadedUids.contains(member.uid)) {
-        _badgeLoadedUids.add(member.uid);
-        PbDataService().loadPartnerCard(member.uid).then((p) {
-          if (!mounted || p == null) return;
-          setState(() => _partnerBadges[member.uid] = p['badge'] as String?);
-        });
-      }
+  @override
+  void didUpdateWidget(ConnectPartnerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.pairData != oldWidget.pairData) {
+      oldWidget.pairData.removeListener(_onPairDataChanged);
+      widget.pairData.addListener(_onPairDataChanged);
+      _resetCodeInput();
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _invitationScroll.dispose();
     _codeController.dispose();
-    _pulseController.dispose();
     _deepLinkSub?.cancel();
     _approvalTimer?.cancel();
     widget.pairData.removeListener(_onPairDataChanged);
-    for (final sub in _presenceSubs.values) {
-      sub.cancel();
-    }
-    _presenceSubs.clear();
-    _badgeLoadedUids.clear();
     super.dispose();
   }
 
@@ -259,22 +189,33 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   Widget build(BuildContext context) {
     return Theme(
       data: ProfileTheme.themeFor(widget.theme),
-      child: Column(
-        children: [
-          const SizedBox(height: 8),
-          _buildGroupTabs(),
-          Expanded(
-            // Пара с пустым местом: партнёра ещё нет, но пара уже есть. Ей
-            // нужен свой экран — кого ждём, сколько осталось и код второго
-            // места, — а не карточка партнёра с пустотой вместо человека.
-            child: pair.isPaired
-                ? (pair.waitingMode
-                      ? _buildWaitingContent()
-                      : _buildConnectedContent())
-                : _buildInviteContent(),
-          ),
-        ],
-      ),
+      child: _switching
+          ? const Center(child: CircularProgressIndicator())
+          : AbsorbPointer(
+              absorbing: _disconnecting,
+              child: Column(
+                children: [
+                  if (_disconnecting)
+                    LinearProgressIndicator(
+                      semanticsLabel: LocaleService.current.loading,
+                    )
+                  else
+                    const SizedBox(height: 4),
+                  const SizedBox(height: 4),
+                  _buildGroupTabs(),
+                  Expanded(
+                    // Пара с пустым местом: партнёра ещё нет, но пара уже есть. Ей
+                    // нужен свой экран — кого ждём, сколько осталось и код второго
+                    // места, — а не карточка партнёра с пустотой вместо человека.
+                    child: pair.isPaired
+                        ? (pair.waitingMode
+                              ? _buildWaitingContent()
+                              : _buildConnectedContent())
+                        : _buildInviteContent(),
+                  ),
+                ],
+              ),
+            ),
     );
   }
 
@@ -284,79 +225,92 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   Widget _waitingApprovalCard(ColorScheme cs) {
     final s = LocaleService.current;
     _ensureApprovalPolling();
-    return Container(
-      margin: const EdgeInsets.only(top: 4),
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-      decoration: BoxDecoration(
-        color: cs.tertiaryContainer,
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 26,
-            height: 26,
-            child: CircularProgressIndicator(
-              strokeWidth: 2.6,
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.only(top: 4),
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
+        decoration: BoxDecoration(
+          color: cs.tertiaryContainer,
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.schedule_rounded,
+              size: 26,
               color: cs.onTertiaryContainer,
             ),
-          ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  s.waitingPendingTitle,
-                  style: TextStyle(
-                    fontFamily: ProfileTheme.displayFont,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    color: cs.onTertiaryContainer,
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.waitingPendingTitle,
+                    style: TextStyle(
+                      fontFamily: ProfileTheme.displayFont,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: cs.onTertiaryContainer,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  pair.awaitingOwnerName.isEmpty
-                      ? s.waitingPendingHint
-                      : '${pair.awaitingOwnerName}: ${s.waitingPendingHint}',
-                  style: TextStyle(
-                    fontFamily: ProfileTheme.bodyFont,
-                    fontSize: 12.5,
-                    height: 1.3,
-                    color: cs.onTertiaryContainer,
+                  const SizedBox(height: 4),
+                  Text(
+                    pair.awaitingOwnerName.isEmpty
+                        ? s.waitingPendingHint
+                        : '${pair.awaitingOwnerName}: ${s.waitingPendingHint}',
+                    style: TextStyle(
+                      fontFamily: ProfileTheme.bodyFont,
+                      fontSize: 12.5,
+                      height: 1.3,
+                      color: cs.onTertiaryContainer,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  /// Опрос статуса заявки. Раз в пять секунд: подтверждение — событие редкое,
-  /// но ждут его, глядя в экран, и минутная задержка читалась бы как поломка.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _approvalTimer?.cancel();
+    _approvalTimer = null;
+    if (state == AppLifecycleState.resumed) _ensureApprovalPolling();
+  }
+
+  bool get _watchApproval {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return mounted &&
+        pair.awaitingApproval &&
+        (state == null || state == AppLifecycleState.resumed);
+  }
+
+  /// Пока ждём партнёра, один запрос за раз и только на переднем плане.
   void _ensureApprovalPolling() {
-    if (_approvalTimer != null) return;
-    _approvalTimer = Timer.periodic(const Duration(seconds: 5), (t) async {
-      if (!mounted || !pair.awaitingApproval) {
-        t.cancel();
-        _approvalTimer = null;
-        return;
-      }
-      final status = await pair.checkWaitingClaim();
-      if (!mounted) return;
-      if (status == 'approved') {
-        t.cancel();
-        _approvalTimer = null;
-        _showSnack(LocaleService.current.waitingApproved);
-        setState(() {});
-      } else if (status == 'rejected' || status == 'gone') {
-        t.cancel();
-        _approvalTimer = null;
-        _showSnack(LocaleService.current.waitingRejected);
-        setState(() {});
+    if (_approvalTimer != null || _pollingApproval || !_watchApproval) return;
+    _approvalTimer = Timer(const Duration(seconds: 5), () async {
+      _approvalTimer = null;
+      if (!_watchApproval) return;
+      final source = pair;
+      _pollingApproval = true;
+      try {
+        final status = await source.checkWaitingClaim();
+        if (!mounted || source != pair) return;
+        if (status == 'approved') {
+          _showSnack(LocaleService.current.waitingApproved);
+        } else if (status == 'rejected' || status == 'gone') {
+          _showSnack(LocaleService.current.waitingRejected);
+        }
+      } catch (_) {
+        // Сбой связи не означает отказ. Не теряем заявку.
+      } finally {
+        _pollingApproval = false;
+        _ensureApprovalPolling();
       }
     });
   }
@@ -365,7 +319,11 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   Widget _buildWaitingContent() {
     return ListView(
       padding: const EdgeInsets.only(top: 8, bottom: 120),
-      children: [WaitingCard(pair: pair, theme: widget.theme)],
+      children: [
+        if (pair.awaitingApproval)
+          _waitingApprovalCard(ProfileTheme.themeFor(widget.theme).colorScheme),
+        WaitingCard(pair: pair, theme: widget.theme),
+      ],
     );
   }
 
@@ -432,362 +390,65 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   }
 
   // ═══════════════════════════════════════════════════
-  //  GROUP TABS — horizontal scrollable chips
-  // ═══════════════════════════════════════════════════
+  // Выбор связи. Пока менеджер переключает активную группу, ни одна
+  // кнопка предыдущей пары не должна обратиться к следующей.
   Widget _buildGroupTabs() {
-    final cs = Theme.of(context).colorScheme;
     final mgr = pair.manager;
-    final conns = mgr.connections.where((c) => !c.isSolo).toList();
-    final isSolo = mgr.isSoloMode;
-    final n = conns.length;
+    final active = mgr.activeConnection;
+    final paired = pair.isPaired && !pair.waitingMode;
+    return ConnectionBar(
+      connections: mgr.connections,
+      active: active,
+      onSelect: _activate,
+      onAdd: _showAddGroupDialog,
+      onManage:
+          active != null &&
+              !active.isSolo &&
+              (paired || mgr.connections.length > 1)
+          ? _showConnectionActions
+          : null,
+    );
+  }
 
-    int activeIdx = -1;
-    if (!isSolo) {
-      for (int i = 0; i < n; i++) {
-        if (mgr.connections.indexOf(conns[i]) == mgr.activeConnectionIndex) {
-          activeIdx = i;
-          break;
-        }
-      }
-    }
-    if (activeIdx < 0 && n > 0) activeIdx = 0;
-
-    final Connection? active = n > 0 ? conns[activeIdx] : null;
-    // Кольцо: при 2+ группах слева и справа ВСЕГДА кто-то есть (по кругу),
-    // крайний слева уходит в центр, последний становится левым соседом.
-    final Connection? prev = n >= 2 ? conns[(activeIdx - 1 + n) % n] : null;
-    final Connection? next = n >= 2 ? conns[(activeIdx + 1) % n] : null;
-
-    Future<void> activate(int rawIdx, int dir) async {
-      if (n == 0) return;
-      final idx =
-          ((rawIdx % n) + n) % n; // круговой индекс (бесконечная прокрутка)
-      if (idx == activeIdx && !isSolo) return;
-      if (mounted) setState(() => _carDir = dir);
-      final mi = mgr.connections.indexOf(conns[idx]);
-      await mgr.switchToConnection(mi);
-      if (!mounted) return;
+  Future<void> _activate(Connection connection) async {
+    final mgr = pair.manager;
+    final index = mgr.connections.indexOf(connection);
+    if (_switching || index < 0 || mgr.activeConnection == connection) return;
+    setState(() {
+      _switching = true;
       _resetCodeInput();
-      setState(() {});
+    });
+    try {
+      if (connection.isSolo) {
+        await mgr.switchToSolo();
+      } else {
+        await mgr.switchToConnection(index);
+      }
+    } catch (_) {
+      if (mounted) _showSnack(LocaleService.current.error);
+    } finally {
+      if (mounted) setState(() => _switching = false);
     }
-
-    return SizedBox(
-      height: 64,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18),
-        child: Row(
-          children: [
-            _soloBtn(cs, isSolo),
-            const SizedBox(width: 6),
-            Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onHorizontalDragEnd: (d) {
-                  final v = d.primaryVelocity ?? 0;
-                  if (v < -60) {
-                    activate(activeIdx + 1, 1);
-                  } else if (v > 60) {
-                    activate(activeIdx - 1, -1);
-                  }
-                },
-                child: Row(
-                  children: [
-                    _peekSlot(prev, cs, () => activate(activeIdx - 1, -1)),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: isSolo ? () => activate(activeIdx, 1) : null,
-                        // Удержание открывает СПИСОК действий, а не сразу
-                        // удаление. Раньше зажатая пилюля вела прямо в «удалить
-                        // подключение», и человек, разбираясь с каруселью, за
-                        // одиннадцать секунд снёс три живые пары — 102
-                        // сообщения и 53 воспоминания в одной из них (разбор 15
-                        // августа 2026). Он был уверен, что ничего не удалял:
-                        // ни жест, ни лист не говорили, какую пару уносят.
-                        onLongPress: () {
-                          if (mgr.connections.length > 1 && active != null) {
-                            _showConnectionActions(active);
-                          }
-                        },
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 420),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeInCubic,
-                          transitionBuilder: _carouselTransition,
-                          child: KeyedSubtree(
-                            key: ValueKey(
-                              'center-$isSolo-${active?.id ?? 'none'}',
-                            ),
-                            child: _centerPill(active, cs, isSolo),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    _peekSlot(next, cs, () => activate(activeIdx + 1, 1)),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            _addBtn(cs),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _carouselTransition(Widget child, Animation<double> anim) {
-    final slide = Tween<Offset>(
-      begin: Offset(0.16 * _carDir, 0),
-      end: Offset.zero,
-    ).animate(anim);
-    return FadeTransition(
-      opacity: anim,
-      child: SlideTransition(position: slide, child: child),
-    );
-  }
-
-  Widget _soloBtn(ColorScheme cs, bool active) {
-    return GestureDetector(
-      onTap: () async {
-        await pair.manager.switchToSolo();
-        if (!mounted) return;
-        _resetCodeInput();
-        setState(() {});
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 350),
-        curve: Curves.easeOutCubic,
-        width: 52,
-        height: 52,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: active ? cs.secondaryContainer : cs.surfaceContainerHigh,
-        ),
-        child: Icon(
-          Icons.person_rounded,
-          size: 21,
-          color: active ? cs.onSecondaryContainer : cs.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
-
-  Widget _addBtn(ColorScheme cs) {
-    return GestureDetector(
-      onTap: _showAddGroupDialog,
-      child: Container(
-        width: 52,
-        height: 52,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: cs.surfaceContainerHigh,
-        ),
-        child: Icon(Icons.add_rounded, size: 21, color: cs.onSurfaceVariant),
-      ),
-    );
-  }
-
-  // Узкий сосед-круг (44): аватар/буква пары или точка «ждём». Тап → в центр.
-  Widget _peekSlot(Connection? c, ColorScheme cs, VoidCallback onTap) {
-    if (c == null) return const SizedBox(width: 44, height: 52);
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 420),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: _carouselTransition,
-        child: KeyedSubtree(
-          key: ValueKey('peek-${c.id}'),
-          child: _peekCircle(c, cs),
-        ),
-      ),
-    );
-  }
-
-  Widget _peekCircle(Connection c, ColorScheme cs) {
-    final initial = (c.isPaired ? c.partnerName : '?').firstGraphemeUpper('?');
-    final photo = (c.isPaired && c.partners.isNotEmpty)
-        ? c.partners.first.avatar
-        : '';
-    return Container(
-      width: 44,
-      height: 44,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: cs.surfaceContainerHigh,
-      ),
-      clipBehavior: Clip.antiAlias,
-      alignment: Alignment.center,
-      child: !c.isPaired
-          ? Container(
-              width: 9,
-              height: 9,
-              decoration: BoxDecoration(
-                color: cs.primary,
-                shape: BoxShape.circle,
-              ),
-            )
-          : (photo.isNotEmpty
-                ? StorageImage(
-                    imageUrl: photo,
-                    fit: BoxFit.cover,
-                    errorWidget: (a, b, e) => _letterBox(initial, cs),
-                  )
-                : _letterBox(initial, cs)),
-    );
-  }
-
-  // Центральная активная пилюля: имя целиком; влезает — по центру, длинное —
-  // бегущей строкой (телесуфлёр). Точка статуса слева.
-  Widget _centerPill(Connection? c, ColorScheme cs, bool isSolo) {
-    if (c == null) return const SizedBox(width: double.infinity, height: 52);
-    final name = c.isPaired
-        ? (c.partnerCount > 1
-              ? '${c.partners.first.name} +${c.partnerCount - 1}'
-              : c.partnerName)
-        : LocaleService.current.waiting;
-    final highlighted = !isSolo;
-    final bg = highlighted ? cs.secondaryContainer : cs.surfaceContainerHigh;
-    final fg = highlighted ? cs.onSecondaryContainer : cs.onSurfaceVariant;
-    final nameStyle = TextStyle(
-      fontFamily: 'Onest',
-      fontSize: 15,
-      fontWeight: FontWeight.w700,
-      fontVariations: const [FontVariation('wght', 700)],
-      color: fg,
-    );
-    final dot = Container(
-      width: 8,
-      height: 8,
-      decoration: BoxDecoration(
-        color: c.isPaired ? const Color(0xFF16A34A) : cs.primary,
-        shape: BoxShape.circle,
-      ),
-    );
-    return SizedBox(
-      width: double.infinity,
-      height: 52,
-      child: Container(
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(26),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: LayoutBuilder(
-          builder: (context, box) {
-            const hPad = 14.0, dotGap = 8.0;
-            final avail = box.maxWidth - hPad * 2 - 8 - dotGap;
-            final tp = TextPainter(
-              text: TextSpan(text: name, style: nameStyle),
-              maxLines: 1,
-              textDirection: TextDirection.ltr,
-            )..layout();
-            final fits = tp.width <= avail;
-            return Padding(
-              padding: const EdgeInsets.symmetric(horizontal: hPad),
-              child: fits
-                  ? Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        dot,
-                        const SizedBox(width: dotGap),
-                        Flexible(
-                          child: Text(
-                            name,
-                            maxLines: 1,
-                            softWrap: false,
-                            style: nameStyle,
-                          ),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        dot,
-                        const SizedBox(width: dotGap),
-                        Expanded(child: MarqueeText(name, style: nameStyle)),
-                      ],
-                    ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _letterBox(String initial, ColorScheme cs) {
-    return Center(
-      child: Text(
-        initial,
-        style: TextStyle(
-          fontFamily: 'Unbounded',
-          fontWeight: FontWeight.w700,
-          fontVariations: const [FontVariation('wght', 700)],
-          fontSize: 18,
-          color: cs.primary,
-        ),
-      ),
-    );
   }
 
   void _resetCodeInput() {
+    _formatter.clear();
     _codeController.clear();
     _showCodeInput = false;
-    _codeError = false;
+    _codeError = null;
   }
 
   // ═══════════════════════════════════════════════════
   //  CONNECTED — partner linked
   // ═══════════════════════════════════════════════════
   Widget _buildConnectedContent() {
-    return Theme(
-      data: ProfileTheme.themeFor(widget.theme),
-      child: Builder(
-        builder: (context) {
-          final cs = Theme.of(context).colorScheme;
-          return SingleChildScrollView(
-            physics: const BouncingScrollPhysics(),
-            padding: EdgeInsets.fromLTRB(
-              20,
-              10,
-              20,
-              MediaQuery.of(context).padding.bottom + 100,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _connectedHero(cs),
-                const SizedBox(height: 14),
-                _chatTile(cs),
-                const SizedBox(height: 14),
-                _connectedActions(cs),
-                const SizedBox(height: 14),
-                _disconnectButton(cs),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  // Hero «Подключён» — бенто «Ступени»: «печенька» без подложки + счётчик дней
-  // слева; имя-герой + онлайн/тип справа; снизу полоса годовщины. Колонны ровны
-  // по высоте (214), аватар — сама фигура, без плитки за ней.
-  Widget _connectedHero(ColorScheme cs) {
-    final partner = pair.partners.isNotEmpty ? pair.partners.first : null;
-    final title = partner != null
-        ? pair.displayNameOf(partner)
-        : LocaleService.current.waiting;
-    final online =
-        partner != null && (_partnerOnlineStatus[partner.uid] ?? false);
-    // «Дней вместе» — по общей формуле `coupleDaysTogether`: самая ранняя из
-    // даты системного таймера (её человек правит колесом), даты коннекта и
-    // годовщины из профиля. Раньше экран смотрел только в таймер и расходился
-    // с профилем у тех, кто ввёл одну годовщину.
+    final cs = ProfileTheme.themeFor(widget.theme).colorScheme;
+    final partner = pair.partners.firstOrNull;
+    final uid = partner?.uid ?? '';
+    final title = partner == null
+        ? pair.partnerName
+        : pair.displayNameOf(partner);
+    final name = title.trim().isEmpty ? LocaleService.current.waiting : title;
     final relTimer =
         widget.timerService?.systemTimer ?? widget.timerService?.defaultTimer;
     final days =
@@ -797,133 +458,51 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
           anniversary: pair.anniversaryDate,
         ) ??
         pair.daysInLove;
-
-    // Годовщина: ближайшее наступление (месяц/день) от сегодня.
-    int? annivDays;
-    final av = pair.anniversaryDate;
-    if (av != null) {
-      final now = DateTime.now();
-      final today = DateTime(now.year, now.month, now.day);
-      var next = DateTime(now.year, av.month, av.day);
-      if (next.isBefore(today)) next = DateTime(now.year + 1, av.month, av.day);
-      annivDays = next.difference(today).inDays;
-    }
-
-    return Column(
-      children: [
-        SizedBox(
-          height: 214,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 116,
-                child: Column(
-                  children: [
-                    _heroAvatar(
-                      92,
-                      partner?.uid ?? '',
-                      partner?.avatar ?? '',
-                      partner?.name ?? '?',
-                      cs,
-                    ),
-                    const SizedBox(height: 12),
-                    Expanded(
-                      child: _statTile(
-                        cs,
-                        '$days',
-                        LocaleService.current.daysTogetherStat,
-                        bg: cs.tertiaryContainer,
-                        fg: cs.onTertiaryContainer,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  children: [
-                    Expanded(child: _nameTile(cs, title, partner?.uid)),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      height: 46,
-                      child: _chipTile(
-                        cs,
-                        leading: Container(
-                          width: 10,
-                          height: 10,
-                          decoration: BoxDecoration(
-                            color: online
-                                ? const Color(0xFF16A34A)
-                                : cs.onSurfaceVariant,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        text: online
-                            ? LocaleService.current.online
-                            : LocaleService.current.offline,
-                        bg: cs.surfaceContainerHigh,
-                        fg: cs.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      height: 46,
-                      child: _chipTile(
-                        cs,
-                        leading: Icon(
-                          relIconForType(
-                            pair.relationshipType,
-                            customEmoji: pair.relationshipEmoji,
-                          ),
-                          size: 16,
-                          color: cs.onPrimaryContainer,
-                        ),
-                        text: pair.relationshipLabel,
-                        bg: cs.primaryContainer,
-                        fg: cs.onPrimaryContainer,
-                        onTap: () => showRelationshipTypeSheet(
-                          context,
-                          pair: pair,
-                          theme: widget.theme,
-                          onChanged: () {
-                            if (mounted) setState(() {});
-                          },
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (annivDays != null) ...[
-          const SizedBox(height: 12),
-          _anniversaryStrip(cs, annivDays),
-        ],
-      ],
+    final groupId = pair.pairId;
+    VoidCallback? forThisPair(VoidCallback? open) => open == null
+        ? null
+        : () {
+            if (_isCurrent(groupId, uid)) open();
+          };
+    return ConnectedView(
+      key: ValueKey((groupId, uid)),
+      pair: pair,
+      name: name,
+      uid: uid,
+      days: days,
+      avatar: _heroAvatar(84, uid, partner?.avatar ?? '', name, cs),
+      pendingApproval: pair.awaitingApproval ? _waitingApprovalCard(cs) : null,
+      chat: _chatTile(cs, locked: groupId.isEmpty || uid.isEmpty),
+      signals: widget.signals,
+      onBadge: _showBadgeInfo,
+      onRename: uid.isEmpty ? null : () => _renamePartnerByUid(uid),
+      onRelationship: _editRelationship,
+      onManage: _showConnectionActions,
+      onTouch: forThisPair(widget.onTouch),
+      onMissYou: forThisPair(widget.onMissYou),
+      onWishes: forThisPair(widget.onWishes),
     );
   }
 
-  // «Печенька» с фото партнёра, без подложки — сама фигура.
-  // Смена данных ВНУТРИ неподвижного блока: проявление + лёгкий зум (как код).
-  Widget _swap(Object k, Widget child) => AnimatedSwitcher(
-    duration: const Duration(milliseconds: 300),
-    switchInCurve: Curves.easeOutCubic,
-    switchOutCurve: Curves.easeIn,
-    transitionBuilder: (c, a) => FadeTransition(
-      opacity: a,
-      child: ScaleTransition(
-        scale: Tween<double>(begin: 0.94, end: 1.0).animate(a),
-        child: c,
-      ),
-    ),
-    child: KeyedSubtree(key: ValueKey(k), child: child),
-  );
+  bool _isCurrent(String groupId, String uid) =>
+      mounted &&
+      !_switching &&
+      pair.isPaired &&
+      !pair.waitingMode &&
+      pair.pairId == groupId &&
+      (pair.partners.firstOrNull?.uid ?? '') == uid;
 
-  // Аватар в уникальной форме партнёра (по uid); при смене формы — морф.
+  void _editRelationship() {
+    showRelationshipTypeSheet(
+      context,
+      pair: pair,
+      theme: widget.theme,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
   int _shapeIndexFor(String uid) =>
       _shapeIdx[uid] ?? defaultShapeIndexForUid(uid);
 
@@ -932,11 +511,15 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     final map = <String, int>{};
     for (final k in prefs.getKeys()) {
       if (k.startsWith('avatar_shape_')) {
-        final v = prefs.getInt(k);
-        if (v != null) map[k.substring('avatar_shape_'.length)] = v;
+        final v = prefs.get(k);
+        if (v is int && v >= 0 && v < kAvatarShapes.length) {
+          map[k.substring('avatar_shape_'.length)] = v;
+        }
       }
     }
-    if (mounted && map.isNotEmpty) setState(() => _shapeIdx = map);
+    if (mounted && map.isNotEmpty) {
+      setState(() => _shapeIdx = {...map, ..._shapeIdx});
+    }
   }
 
   // Тап по аватарке → следующая форма (морф). Выбор сохраняется локально.
@@ -957,10 +540,17 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     ColorScheme cs,
   ) {
     final idx = _shapeIndexFor(uid);
-    return Center(
+    return Semantics(
+      button: uid.isNotEmpty,
+      label: uid.isEmpty
+          ? name
+          : ruEn('Изменить форму аватара', 'Change avatar shape'),
+      onTap: uid.isEmpty ? null : () => _cycleShape(uid),
+      excludeSemantics: true,
       child: PressableScale(
         onTap: uid.isEmpty ? null : () => _cycleShape(uid),
         child: FramedAvatar(
+          refreshFrame: false,
           uid: uid,
           size: size,
           child: MorphAvatar(
@@ -976,259 +566,6 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
                 : _heroInitial(name, cs),
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _statTile(
-    ColorScheme cs,
-    String number,
-    String caption, {
-    required Color bg,
-    required Color fg,
-  }) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _swap(
-            'stat-$number',
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Text(
-                number,
-                maxLines: 1,
-                style: TextStyle(
-                  fontFamily: 'Unbounded',
-                  fontWeight: FontWeight.w800,
-                  fontVariations: const [FontVariation('wght', 800)],
-                  fontSize: 36,
-                  height: 0.95,
-                  letterSpacing: -1.5,
-                  color: fg,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            caption,
-            maxLines: 2,
-            style: TextStyle(
-              fontFamily: 'Onest',
-              fontWeight: FontWeight.w600,
-              fontVariations: const [FontVariation('wght', 600)],
-              fontSize: 12,
-              height: 1.1,
-              color: fg,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _nameTile(ColorScheme cs, String title, String? badgeUid) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(20, 16, 14, 16),
-      decoration: BoxDecoration(
-        color: cs.secondaryContainer,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          // Верхняя строка занята: слева «Plus», справа карандаш. Имя стоит
-          // ниже со своим значком сразу за последней буквой. Пока значок и
-          // карандаш висели по углам, длинное имя («JB SHARAN», снимок
-          // 17.08.2026) уезжало под кнопку правки, а значок отрывался от ника.
-          Padding(
-            padding: EdgeInsets.only(top: badgeUid != null ? 30 : 0),
-            child: Align(
-              alignment: Alignment.bottomLeft,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Flexible(
-                    child: _swap(
-                      'name-$title',
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.bottomLeft,
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          style: TextStyle(
-                            fontFamily: 'Unbounded',
-                            fontWeight: FontWeight.w800,
-                            fontVariations: const [FontVariation('wght', 800)],
-                            fontSize: 44,
-                            height: 1.0,
-                            letterSpacing: -1.5,
-                            color: cs.onPrimaryContainer,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (badgeUid != null) ...[
-                    const SizedBox(width: 8),
-                    _badgeIcon(badgeUid),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          // Своя подпись для человека: раньше карандаш стоял в карточке
-          // участников, а её редизайн убрал с экрана — вместе с ней пропала и
-          // возможность переименовать. Возвращаем туда, где имя и показывается.
-          if (badgeUid != null)
-            Positioned(
-              top: -8,
-              right: -6,
-              child: IconButton(
-                onPressed: () => _renamePartnerByUid(badgeUid),
-                tooltip: LocaleService.current.renamePartner,
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  Icons.edit_rounded,
-                  size: 18,
-                  color: cs.onSecondaryContainer.withValues(alpha: 0.7),
-                ),
-              ),
-            ),
-          if (badgeUid != null && (_partnerPlus[badgeUid] ?? false))
-            Positioned(top: 0, left: 0, child: PlusBadge(theme: widget.theme)),
-        ],
-      ),
-    );
-  }
-
-  Widget _chipTile(
-    ColorScheme cs, {
-    required Widget leading,
-    required String text,
-    required Color bg,
-    required Color fg,
-    VoidCallback? onTap,
-  }) {
-    final tile = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: _swap(
-        'chip-$text',
-        Row(
-          children: [
-            leading,
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                text,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontFamily: 'Onest',
-                  fontWeight: FontWeight.w700,
-                  fontVariations: const [FontVariation('wght', 700)],
-                  fontSize: 14,
-                  color: fg,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    return onTap == null ? tile : PressableScale(onTap: onTap, child: tile);
-  }
-
-  Widget _anniversaryStrip(ColorScheme cs, int daysUntil) {
-    final today = daysUntil == 0;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 12, 20, 12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(26),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 48,
-            height: 48,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: cs.primary,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Icon(Icons.event_rounded, size: 24, color: cs.onPrimary),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: _swap(
-              'anniv-$daysUntil',
-              today
-                  ? Text(
-                      LocaleService.current.anniversaryTodayTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: 'Unbounded',
-                        fontWeight: FontWeight.w700,
-                        fontVariations: const [FontVariation('wght', 700)],
-                        fontSize: 15,
-                        color: cs.onSurface,
-                      ),
-                    )
-                  : Row(
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: [
-                        Text(
-                          '$daysUntil',
-                          style: TextStyle(
-                            fontFamily: 'Unbounded',
-                            fontWeight: FontWeight.w800,
-                            fontVariations: const [FontVariation('wght', 800)],
-                            fontSize: 23,
-                            letterSpacing: -0.5,
-                            color: cs.onSurface,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            LocaleService.current.daysUntilAnniversary,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: 'Onest',
-                              fontWeight: FontWeight.w600,
-                              fontVariations: const [
-                                FontVariation('wght', 600),
-                              ],
-                              fontSize: 14,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -1250,184 +587,54 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     );
   }
 
-  Widget _membersCard(ColorScheme cs) {
-    final partners = pair.partners;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 18, 10, 12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 6),
-            child: Text(
-              LocaleService.current
-                  .membersCount(partners.length + 1)
-                  .toUpperCase(),
-              style: TextStyle(
-                fontFamily: 'Onest',
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                fontVariations: const [FontVariation('wght', 700)],
-                letterSpacing: 2,
-                color: cs.onSurfaceVariant,
-              ),
-            ),
-          ),
-          ...partners.map(
-            (m) => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Row(
-                children: [
-                  _memberAvatar(m.avatar, m.name, 40),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                pair.displayNameOf(m).isNotEmpty
-                                    ? pair.displayNameOf(m)
-                                    : LocaleService.current.member,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: 'Onest',
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                  fontVariations: const [
-                                    FontVariation('wght', 700),
-                                  ],
-                                  color: cs.onSurface,
-                                ),
-                              ),
-                            ),
-                            _badgeIcon(m.uid),
-                          ],
-                        ),
-                        if (NicknameService.instance.get(m.uid).isNotEmpty)
-                          Text(
-                            m.name,
-                            style: TextStyle(
-                              fontFamily: 'Onest',
-                              fontVariations: const [
-                                FontVariation('wght', 400),
-                              ],
-                              fontSize: 11.5,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: ruEn('Переименовать', 'Rename'),
-                    onPressed: () => _showRenameDialog(m),
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      Icons.edit_rounded,
-                      size: 18,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  _buildPresenceBadge(m.uid),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _connectedActions(ColorScheme cs) {
-    final canInvite = pair.canInviteMore;
-    return Row(
-      children: [
-        if (canInvite) ...[
-          Expanded(
-            child: _connectTile(
-              bg: cs.tertiaryContainer,
-              fg: cs.onTertiaryContainer,
-              icon: Icons.person_add_rounded,
-              label: LocaleService.current.inviteMore,
-              onTap: _showInviteMoreSheet,
-            ),
-          ),
-          const SizedBox(width: 12),
-        ],
-        Expanded(
-          child: _connectTile(
-            bg: cs.surfaceContainerHighest,
-            fg: cs.onSurface,
-            icon: Icons.qr_code_2_rounded,
-            label: LocaleService.current.showQr,
-            onTap: _showQRDialog,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _disconnectButton(ColorScheme cs) {
-    return PressableScale(
-      onTap: _showUnpairDialog,
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: cs.error,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.link_off_rounded, color: cs.onError, size: 20),
-            const SizedBox(width: 10),
-            Text(
-              LocaleService.current.disconnect,
-              style: TextStyle(
-                fontFamily: 'Onest',
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                fontVariations: const [FontVariation('wght', 700)],
-                color: cs.onError,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // ═══════════════════════════════════════════════════
   //  INVITE — connect partner (unpaired)
   // ═══════════════════════════════════════════════════
   Future<void> _handleRegenerate() async {
-    if (_generating) return;
+    if (_generating || _sessionLost || _shownCode.isEmpty) return;
+    final previous = _shownCode;
+    final origin = pair.manager.activeConnection;
     setState(() => _generating = true);
-    await pair.regenerateCode();
-    if (!mounted) return;
-    setState(() => _generating = false);
-    // Сервер не выдал код — хвалиться нечем.
-    if (_shownCode.isNotEmpty) {
+    try {
+      await pair.regenerateCode().timeout(const Duration(seconds: 20));
+    } catch (_) {
+      // Не заменяем подтверждённый код пустым или выдуманным.
+    } finally {
+      if (mounted) setState(() => _generating = false);
+    }
+    if (!mounted || pair.manager.activeConnection != origin || pair.isPaired) {
+      return;
+    }
+    if (_shownCode.isNotEmpty && _shownCode != previous) {
       _showSnack(LocaleService.current.newCodeGenerated);
+    } else if (_shownCode.isNotEmpty) {
+      _showSnack(
+        ruEn(
+          'Не удалось обновить приглашение. Прежний код сохранён.',
+          'Could not update the invitation. Your previous code was kept.',
+        ),
+      );
     }
   }
 
-  void _handleCopy() {
+  Future<void> _handleCopy() async {
     final code = _shownCode;
     if (code.isEmpty) return;
-    Clipboard.setData(ClipboardData(text: code));
+    final source = pair.manager.activeConnection;
+    try {
+      await Clipboard.setData(ClipboardData(text: code));
+    } catch (_) {
+      if (mounted && pair.manager.activeConnection == source) {
+        _showSnack(
+          ruEn('Не удалось скопировать код', 'Could not copy the code'),
+        );
+      }
+      return;
+    }
+    if (!mounted ||
+        pair.manager.activeConnection != source ||
+        _shownCode != code) {
+      return;
+    }
     _showSnack(LocaleService.current.codeCopied);
     setState(() => _copied = true);
     Future.delayed(const Duration(milliseconds: 1300), () {
@@ -1435,11 +642,35 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     });
   }
 
+  Future<void> _shareInvite(
+    String text, {
+    required String subject,
+    required Rect? sharePositionOrigin,
+  }) async {
+    try {
+      await Share.share(
+        text,
+        subject: subject,
+        sharePositionOrigin: sharePositionOrigin,
+      );
+    } catch (_) {
+      _showSnack(
+        ruEn(
+          'Не удалось открыть меню отправки',
+          'Could not open the share menu',
+        ),
+      );
+    }
+  }
+
   Future<void> _handleShare() async {
     final code = _shownCode;
-    if (code.isEmpty) return;
+    if (code.isEmpty || pair.inviteLink.isEmpty) {
+      _showSnack(LocaleService.current.inviteCodeNotReady);
+      return;
+    }
     final origin = shareOriginFromContext(context);
-    await Share.share(
+    await _shareInvite(
       LocaleService.current.shareInviteText(code, pair.inviteLink),
       subject: LocaleService.current.loveAppInvitation,
       sharePositionOrigin: origin,
@@ -1457,6 +688,7 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
           final cs = Theme.of(context).colorScheme;
           final loading = _generating || _shownCode.isEmpty;
           return SingleChildScrollView(
+            controller: _invitationScroll,
             physics: const BouncingScrollPhysics(),
             padding: EdgeInsets.fromLTRB(
               20,
@@ -1467,22 +699,23 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (pair.awaitingApproval) ...[
+                  _waitingApprovalCard(cs),
+                  const SizedBox(height: 14),
+                ],
                 _heroCode(cs, loading),
                 const SizedBox(height: 14),
-                _actionsRow(cs),
+                _actionsRow(),
                 const SizedBox(height: 14),
-                _chatTile(cs, locked: true),
+                _enterCodeCard(cs),
                 const SizedBox(height: 14),
                 _connectTiles(cs),
                 const SizedBox(height: 14),
-                _enterCodeCard(cs),
+                _chatTile(cs, locked: true),
                 const SizedBox(height: 14),
                 // Он в армии, на вахте, в экспедиции — приложение ему поставить
                 // некуда. Пара заводится на одного, второе место ждёт.
                 _buildWaitingEntry(),
-                // Заявку подтверждают в этом же экране, но она приходит уже
-                // после создания пары, поэтому карточка живёт в режиме ожидания.
-                if (pair.awaitingApproval) _waitingApprovalCard(cs),
               ],
             ),
           );
@@ -1492,117 +725,64 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   }
 
   Widget _heroCode(ColorScheme cs, bool loading) {
-    final myInitial = (widget.userData?.displayName ?? '').firstGraphemeUpper(
-      'Я',
-    );
-    return Container(
-      padding: const EdgeInsets.fromLTRB(24, 26, 24, 30),
-      decoration: BoxDecoration(
-        // Не `primaryContainer`: у тем, нарисованных руками, он равен фону
-        // страницы, и карточка кода пропадала совсем (разница по цвету ΔE 0,0
-        // у Фиолетовой). `surfaceContainerHighest` — единственная поверхность,
-        // которую видно во всех палитрах: худший случай ΔE 4,3.
-        color: cs.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(40),
-      ),
-      child: Column(
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CookieAvatar(
-                size: 64,
-                color: cs.primary,
-                onColor: cs.onPrimary,
-                initial: myInitial,
+    final s = LocaleService.current;
+    return Material(
+      color: cs.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(24),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              s.yourInviteCode,
+              textAlign: TextAlign.center,
+              style: AppFonts.onest(
+                size: 15,
+                weight: 600,
+                color: cs.onSurfaceVariant,
               ),
-              Transform.translate(
-                offset: const Offset(-14, 0),
-                child: DashedRing(
-                  size: 64,
-                  color: cs.onPrimaryContainer.withValues(alpha: 0.42),
-                  child: Icon(
-                    Icons.add_rounded,
-                    size: 26,
-                    color: cs.onPrimaryContainer.withValues(alpha: 0.55),
+            ),
+            const SizedBox(height: 12),
+            if (_sessionLost)
+              _sessionLostNotice(cs)
+            else if (_generating)
+              const Center(child: CircularProgressIndicator())
+            else if (loading)
+              PendingInvitation(
+                key: ObjectKey(pair.manager.activeConnection),
+                pair: pair,
+                onChanged: () {
+                  if (mounted) setState(() {});
+                },
+              )
+            else
+              InviteCodeText(code: _shownCode),
+            const SizedBox(height: 6),
+            Align(
+              child: TextButton.icon(
+                key: const ValueKey('connection-relationship'),
+                onPressed: _editRelationship,
+                icon: Icon(
+                  relIconForType(
+                    pair.relationshipType,
+                    customEmoji: pair.relationshipEmoji,
                   ),
+                  size: 18,
+                ),
+                label: Text(
+                  pair.relationshipLabel,
+                  textAlign: TextAlign.center,
+                  style: AppFonts.onest(size: 15, weight: 650),
+                ),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  foregroundColor: cs.primary,
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Text(
-            LocaleService.current.yourInviteCode.toUpperCase(),
-            style: TextStyle(
-              fontFamily: 'Onest',
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              fontVariations: const [FontVariation('wght', 700)],
-              letterSpacing: 2.4,
-              color: cs.onPrimaryContainer.withValues(alpha: 0.66),
             ),
-          ),
-          const SizedBox(height: 14),
-          if (_sessionLost)
-            _sessionLostNotice(cs)
-          else
-            AnimatedInviteCode(
-              code: _shownCode,
-              loading: loading,
-              color: cs.onPrimaryContainer,
-              fontSize: 52,
-            ),
-          const SizedBox(height: 18),
-          GestureDetector(
-            onTap: () => showRelationshipTypeSheet(
-              context,
-              pair: pair,
-              theme: widget.theme,
-              onChanged: () {
-                if (mounted) setState(() {});
-              },
-            ),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-              decoration: BoxDecoration(
-                color: cs.onPrimaryContainer.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Значок, а не эмодзи: тот красится системой и в тёмной теме
-                  // светится ярче самой подписи.
-                  Icon(
-                    relIconForType(
-                      pair.relationshipType,
-                      customEmoji: pair.relationshipEmoji,
-                    ),
-                    size: 17,
-                    color: cs.onPrimaryContainer,
-                  ),
-                  const SizedBox(width: 7),
-                  Text(
-                    pair.relationshipLabel,
-                    style: TextStyle(
-                      fontFamily: 'Onest',
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      fontVariations: const [FontVariation('wght', 700)],
-                      color: cs.onPrimaryContainer,
-                    ),
-                  ),
-                  const SizedBox(width: 3),
-                  Icon(
-                    Icons.expand_more_rounded,
-                    size: 18,
-                    color: cs.onPrimaryContainer.withValues(alpha: 0.6),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1636,88 +816,85 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     );
   }
 
-  Widget _actionsRow(ColorScheme cs) {
-    final hasCode = _shownCode.isNotEmpty;
-    return Row(
-      children: [
-        Expanded(
-          child: FilledButton.icon(
-            onPressed: hasCode ? _handleCopy : null,
-            icon: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
-              child: Icon(
-                _copied ? Icons.check_rounded : Icons.copy_rounded,
-                key: ValueKey(_copied),
-                size: 20,
-              ),
-            ),
-            label: Text(LocaleService.current.copy),
-          ),
-        ),
-        const SizedBox(width: 10),
-        _circleButton(
-          cs: cs,
-          onTap: hasCode ? _handleShare : null,
-          child: Icon(
-            Icons.ios_share_rounded,
-            size: 22,
-            color: cs.onSecondaryContainer,
-          ),
-        ),
-        const SizedBox(width: 10),
-        _circleButton(
-          cs: cs,
-          // Без сессии сервер код не выдаст: кнопка только крутила бы вхолостую.
-          onTap: (_generating || _sessionLost) ? null : _handleRegenerate,
-          child: _generating
-              ? ExpressiveLoadingIndicator(
-                  color: cs.primary,
-                  constraints: const BoxConstraints.tightFor(
-                    width: 28,
-                    height: 28,
-                  ),
-                )
-              : Icon(
-                  Icons.refresh_rounded,
-                  size: 22,
-                  color: cs.onSecondaryContainer,
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _circleButton({
-    required ColorScheme cs,
-    required Widget child,
-    required VoidCallback? onTap,
-  }) {
-    return Material(
-      color: cs.secondaryContainer,
-      shape: const CircleBorder(),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: SizedBox(width: 56, height: 56, child: Center(child: child)),
+  Widget _actionsRow() {
+    final s = LocaleService.current;
+    final hasCode = _shownCode.isNotEmpty && !_generating;
+    final share = FilledButton.icon(
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(48, 54),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
       ),
+      onPressed: hasCode ? _handleShare : null,
+      label: Text(s.share, textAlign: TextAlign.center),
+      icon: const Icon(Icons.ios_share_rounded, size: 20),
+    );
+    final more = [
+      IconButton.filledTonal(
+        tooltip: s.copy,
+        onPressed: hasCode ? _handleCopy : null,
+        icon: Icon(_copied ? Icons.check_rounded : Icons.copy_rounded),
+      ),
+      const SizedBox(width: 4),
+      IconButton.filledTonal(
+        tooltip: s.regenerate,
+        onPressed: hasCode ? _handleRegenerate : null,
+        icon: const Icon(Icons.refresh_rounded),
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, box) {
+        final label = TextPainter(
+          text: TextSpan(
+            text: s.share,
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+        )..layout();
+        final wrap = label.width + 172 > box.maxWidth;
+        label.dispose();
+        if (wrap) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              share,
+              const SizedBox(height: 6),
+              Row(mainAxisAlignment: MainAxisAlignment.center, children: more),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: share),
+            const SizedBox(width: 8),
+            ...more,
+          ],
+        );
+      },
     );
   }
 
-  /// Плитка чата. [locked] — пары ещё нет: чат в этом состоянии открывался, но
-  /// сообщение из него не уходило («Не удалось отправить»), а в шапке вместо
-  /// имени партнёра стояла пустая пилюля. Теперь плитка приглушена и говорит,
-  /// чего ждать, — как приглушённые кнопки одиночки на главной.
   Widget _chatTile(ColorScheme cs, {bool locked = false}) {
     if (locked) {
       return _chatTileBody(cs, locked: true, onTap: _explainChatNeedsPartner);
     }
-    // Чат вырастает из своей плитки и складывается обратно в неё.
+    final groupId = pair.pairId;
+    final uid = pair.partners.firstOrNull?.uid ?? '';
     return UnfoldSource(
-      fill: cs.secondaryContainer,
-      radius: 28,
-      builder: (_, tile) =>
-          _chatTileBody(cs, locked: false, onTap: () => _openChat(from: tile)),
+      fill: cs.primary,
+      radius: 22,
+      builder: (_, tile) => StableStreamBuilder<bool>(
+        create: () => widget.signals.unread(groupId),
+        keys: [groupId, widget.signals],
+        builder: (context, snap) => _chatTileBody(
+          cs,
+          locked: false,
+          unread: snap.data == true,
+          onTap: () {
+            if (_isCurrent(groupId, uid)) _openChat(from: tile);
+          },
+        ),
+      ),
     );
   }
 
@@ -1725,90 +902,66 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     ColorScheme cs, {
     required bool locked,
     required VoidCallback onTap,
+    bool unread = false,
   }) {
-    return PressableScale(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: locked ? cs.surfaceContainerHigh : cs.secondaryContainer,
-          borderRadius: BorderRadius.circular(28),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 52,
-              height: 52,
-              decoration: BoxDecoration(
-                color: locked ? cs.surfaceContainerHighest : cs.primary,
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: Icon(
+    final s = LocaleService.current;
+    final color = locked ? cs.onSurfaceVariant : cs.onPrimary;
+    return Material(
+      color: locked ? cs.surfaceContainerHigh : cs.primary,
+      borderRadius: BorderRadius.circular(22),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(22),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+          child: Row(
+            children: [
+              Icon(
                 locked
                     ? Icons.chat_bubble_outline_rounded
                     : Icons.chat_bubble_rounded,
-                color: locked ? cs.onSurfaceVariant : cs.onPrimary,
-                size: 24,
+                color: color,
               ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    LocaleService.current.chatTitle,
-                    style: TextStyle(
-                      fontFamily: 'Unbounded',
-                      fontWeight: FontWeight.w700,
-                      fontVariations: const [FontVariation('wght', 700)],
-                      fontSize: 17,
-                      color: locked
-                          ? cs.onSurfaceVariant
-                          : cs.onSecondaryContainer,
-                    ),
-                  ),
-                  if (locked) ...[
-                    const SizedBox(height: 3),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                     Text(
-                      LocaleService.current.chatWaitsForPartner,
-                      style: TextStyle(
-                        fontFamily: 'Onest',
-                        fontSize: 12.5,
-                        height: 1.25,
-                        color: cs.onSurfaceVariant,
+                      s.chatTitle,
+                      style: AppFonts.unbounded(
+                        size: 17,
+                        weight: 700,
+                        color: color,
                       ),
                     ),
+                    if (locked || unread) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        locked
+                            ? s.chatWaitsForPartner
+                            : ruEn('Новые сообщения', 'New messages'),
+                        style: AppFonts.onest(
+                          size: 14,
+                          weight: 500,
+                          height: 1.3,
+                          color: color,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-            if (!locked)
-              StableStreamBuilder<bool>(
-                create: () =>
-                    ChatService.instance.watchHasUnread(widget.pairData.pairId),
-                keys: [widget.pairData.pairId],
-                builder: (context, snap) {
-                  if (snap.data != true) return const SizedBox.shrink();
-                  return Container(
-                    margin: const EdgeInsets.only(right: 8),
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: cs.primary,
-                      shape: BoxShape.circle,
-                    ),
-                  );
-                },
+              const SizedBox(width: 8),
+              Icon(
+                locked
+                    ? Icons.lock_outline_rounded
+                    : Icons.arrow_forward_rounded,
+                color: color,
               ),
-            Icon(
-              locked ? Icons.lock_outline_rounded : Icons.arrow_forward_rounded,
-              size: 22,
-              color: (locked ? cs.onSurfaceVariant : cs.onSecondaryContainer)
-                  .withValues(alpha: 0.5),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1825,79 +978,34 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   }
 
   Widget _connectTiles(ColorScheme cs) {
-    return Row(
+    final s = LocaleService.current;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(
-          child: _connectTile(
-            bg: cs.tertiaryContainer,
-            fg: cs.onTertiaryContainer,
-            icon: Icons.qr_code_2_rounded,
-            label: LocaleService.current.showQr,
-            onTap: _showQRDialog,
-          ),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.qr_code_scanner_rounded),
+          label: Text(s.scanQr, textAlign: TextAlign.center),
+          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 52)),
+          onPressed: _openQRScanner,
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _connectTile(
-            bg: cs.surfaceContainerHighest,
-            fg: cs.onSurface,
-            icon: Icons.qr_code_scanner_rounded,
-            label: LocaleService.current.scanQr,
-            onTap: _openQRScanner,
-          ),
+        const SizedBox(height: 6),
+        TextButton.icon(
+          icon: const Icon(Icons.qr_code_rounded),
+          label: Text(s.showQr, textAlign: TextAlign.center),
+          style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+          onPressed: _shownCode.isEmpty || _generating ? null : _showQRDialog,
         ),
       ],
-    );
-  }
-
-  Widget _connectTile({
-    required Color bg,
-    required Color fg,
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-  }) {
-    return PressableScale(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(30),
-        ),
-        child: Column(
-          children: [
-            Container(
-              width: 52,
-              height: 52,
-              decoration: BoxDecoration(
-                color: fg.withValues(alpha: 0.12),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(icon, color: fg, size: 27),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              label,
-              style: TextStyle(
-                fontFamily: 'Onest',
-                fontWeight: FontWeight.w700,
-                fontVariations: const [FontVariation('wght', 700)],
-                fontSize: 15,
-                color: fg,
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 
   Widget _enterCodeCard(ColorScheme cs) {
     final open = _showCodeInput;
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 240),
-      curve: Curves.easeOutCubic,
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : Motion.block,
+      curve: Motion.standard,
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(open ? 28 : 999),
@@ -1905,47 +1013,53 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
       padding: EdgeInsets.all(open ? 18 : 12),
       child: Column(
         children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => setState(() => _showCodeInput = !_showCodeInput),
-            child: Row(
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: cs.tertiaryContainer,
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Icon(
-                    Icons.keyboard_rounded,
-                    color: cs.onTertiaryContainer,
-                    size: 24,
-                  ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Text(
-                    LocaleService.current.haveACode,
-                    style: TextStyle(
-                      fontFamily: 'Onest',
-                      fontWeight: FontWeight.w700,
-                      fontVariations: const [FontVariation('wght', 700)],
-                      fontSize: 15.5,
-                      color: cs.onSurface,
+          Semantics(
+            button: true,
+            expanded: open,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => setState(() => _showCodeInput = !_showCodeInput),
+              child: Row(
+                children: [
+                  Container(
+                    width: 52,
+                    height: 52,
+                    decoration: BoxDecoration(
+                      color: cs.tertiaryContainer,
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Icon(
+                      Icons.keyboard_rounded,
+                      color: cs.onTertiaryContainer,
+                      size: 24,
                     ),
                   ),
-                ),
-                AnimatedRotation(
-                  turns: open ? 0.5 : 0,
-                  duration: const Duration(milliseconds: 240),
-                  child: Icon(
-                    Icons.expand_more_rounded,
-                    color: cs.onSurfaceVariant,
-                    size: 26,
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Text(
+                      LocaleService.current.haveACode,
+                      style: TextStyle(
+                        fontFamily: 'Onest',
+                        fontWeight: FontWeight.w700,
+                        fontVariations: const [FontVariation('wght', 700)],
+                        fontSize: 15.5,
+                        color: cs.onSurface,
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                  AnimatedRotation(
+                    turns: open ? 0.5 : 0,
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : Motion.block,
+                    child: Icon(
+                      Icons.expand_more_rounded,
+                      color: cs.onSurfaceVariant,
+                      size: 26,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           if (open) ...[
@@ -1955,69 +1069,19 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: _submitCode,
-                child: Text(LocaleService.current.connectPartnerBtn),
+                onPressed: _submitting ? null : _submitCode,
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+                child: Text(
+                  _submitting
+                      ? LocaleService.current.loading
+                      : LocaleService.current.connectPartnerBtn,
+                  textAlign: TextAlign.center,
+                ),
               ),
             ),
           ],
         ],
       ),
-    );
-  }
-
-  /// Бейдж онлайн/офлайн статуса для партнёра
-  Widget _buildPresenceBadge(String uid) {
-    final isOnline = _partnerOnlineStatus[uid] ?? false;
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 300),
-      child: Container(
-        key: ValueKey(isOnline),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: isOnline
-              ? const Color(0xFF4ADE80).withOpacity(0.12)
-              : widget.theme.surfaceMuted,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: isOnline
-                    ? const Color(0xFF16A34A)
-                    : widget.theme.textMuted,
-              ),
-            ),
-            const SizedBox(width: 4),
-            Text(
-              isOnline
-                  ? LocaleService.current.online
-                  : LocaleService.current.offline,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: isOnline
-                    ? const Color(0xFF16A34A)
-                    : widget.theme.textMuted,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _badgeIcon(String uid) {
-    final badge = _partnerBadges[uid];
-    if (badge == null || badge.isEmpty) return const SizedBox.shrink();
-    final icon = ProfileIcon.byId(badge);
-    return GestureDetector(
-      onTap: icon == null ? null : () => _showBadgeInfo(icon),
-      child: BadgeImage(badge, side: 38),
     );
   }
 
@@ -2088,174 +1152,69 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     );
   }
 
-  Widget _memberAvatar(String url, String name, double size) {
-    final initial = name.firstGraphemeUpper('?');
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: widget.theme.isDark ? widget.theme.cardBorder : Colors.white,
-          width: 2,
-        ),
-      ),
-      child: ClipOval(
-        child: url.isNotEmpty
-            ? StorageImage(
-                imageUrl: url,
-                fit: BoxFit.cover,
-                errorWidget: (context, url, error) => Container(
-                  color: primary.withOpacity(0.15),
-                  child: Center(
-                    child: Text(
-                      initial,
-                      style: TextStyle(
-                        fontSize: size * 0.4,
-                        fontWeight: FontWeight.w700,
-                        color: primary,
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : Container(
-                color: primary.withOpacity(0.15),
-                child: Center(
-                  child: Text(
-                    initial,
-                    style: TextStyle(
-                      fontSize: size * 0.4,
-                      fontWeight: FontWeight.w700,
-                      color: primary,
-                    ),
-                  ),
-                ),
+  Future<void> _showInviteMoreSheet() async {
+    final code = _shownCode;
+    final groupId = pair.pairId;
+    final s = LocaleService.current;
+    if (code.isEmpty) {
+      _showSnack(s.inviteCodeNotReady);
+      return;
+    }
+    final copy = await showAppSheet<bool>(
+      context,
+      builder: (ctx) => SheetScaffold(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                s.inviteMoreMembers,
+                style: AppFonts.unbounded(size: 18, weight: 700),
               ),
-      ),
-    );
-  }
-
-  void _showInviteMoreSheet() {
-    showModalBottomSheet(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      backgroundColor: widget.theme.cardSurface,
-      builder: (_) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: widget.theme.divider,
-                borderRadius: BorderRadius.circular(2),
+              Text(s.membersOfMax(pair.members.length, pair.maxMembers)),
+              const SizedBox(height: 20),
+              Text(
+                code,
+                textAlign: TextAlign.center,
+                style: AppFonts.unbounded(size: 24, letterSpacing: 3),
               ),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              LocaleService.current.inviteMoreMembers,
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.w800,
-                color: widget.theme.textPrimary,
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(ctx, true),
+                icon: const Icon(Icons.copy_rounded),
+                label: Text(s.copy),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              LocaleService.current.membersOfMax(
-                pair.members.length,
-                pair.maxMembers,
+              TextButton.icon(
+                onPressed: () => Navigator.pop(ctx, false),
+                icon: const Icon(Icons.share_rounded),
+                label: Text(s.share),
               ),
-              style: TextStyle(fontSize: 13, color: widget.theme.textMuted),
-            ),
-            const SizedBox(height: 24),
-            _buildCodeCells(
-              code: pair.inviteCode,
-              color: primary,
-              cellWidth: 42,
-              cellHeight: 52,
-              fontSize: 22,
-            ),
-            const SizedBox(height: 20),
-            Row(
-              children: [
-                Expanded(
-                  child: _outlineButton(
-                    icon: Icons.copy_rounded,
-                    label: LocaleService.current.copy,
-                    onTap: () {
-                      Clipboard.setData(ClipboardData(text: pair.inviteCode));
-                      Navigator.pop(context);
-                      _showSnack(LocaleService.current.codeCopied);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: ElevatedButton.icon(
-                      onPressed: () async {
-                        // origin считаем ДО Navigator.pop — иначе контекст
-                        // диалога уже мёртв и на iPad popover не откроется.
-                        final origin = shareOriginFromContext(context);
-                        if (pair.inviteLink.isEmpty) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                LocaleService.current.inviteCodeNotReady,
-                              ),
-                            ),
-                          );
-                          return;
-                        }
-                        Navigator.pop(context);
-                        await Share.share(
-                          LocaleService.current.shareGroupInviteText(
-                            pair.inviteCode,
-                            pair.inviteLink,
-                          ),
-                          subject: LocaleService.current.groupInvitation,
-                          sharePositionOrigin: origin,
-                        );
-                      },
-                      icon: const Icon(Icons.share_rounded, size: 16),
-                      label: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          LocaleService.current.share,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: primary,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            SizedBox(height: MediaQuery.of(context).padding.bottom + 16),
-          ],
+            ],
+          ),
         ),
       ),
     );
+    if (copy == null ||
+        !mounted ||
+        groupId != pair.pairId ||
+        code != _shownCode) {
+      return;
+    }
+    if (copy) {
+      _handleCopy();
+      return;
+    }
+    if (pair.inviteLink.isEmpty) {
+      _showSnack(s.inviteCodeNotReady);
+      return;
+    }
+    await _shareInvite(
+      s.shareGroupInviteText(code, pair.inviteLink),
+      subject: s.groupInvitation,
+      sharePositionOrigin: shareOriginFromContext(context),
+    );
   }
-
-  // ═══════════════════════════════════════════════════
-  //  UI HELPERS
-  // ═══════════════════════════════════════════════════
 
   String _getConnectedSuccessMessage() {
     final s = LocaleService.current;
@@ -2274,323 +1233,6 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
   }
 
   // ═══════════════════════════════════════════════════
-  //  JOIN ANOTHER GROUP (in connected view)
-  // ═══════════════════════════════════════════════════
-  Widget _buildJoinAnotherGroupCard() {
-    return _glassCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF3B82F6).withOpacity(0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: const Icon(
-                  Icons.group_add_rounded,
-                  color: Color(0xFF3B82F6),
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      LocaleService.current.joinAnotherGroup,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: widget.theme.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      LocaleService.current.enterCodeScanQr,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: widget.theme.textMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          // ── Quick actions: Scan QR and Enter Code ──
-          Row(
-            children: [
-              Expanded(
-                child: _outlineButton(
-                  icon: Icons.qr_code_scanner_rounded,
-                  label: LocaleService.current.scanQr,
-                  onTap: _openQRScanner,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: GestureDetector(
-                  onTap: () => setState(() => _showCodeInput = !_showCodeInput),
-                  child: Container(
-                    height: 44,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: _showCodeInput ? primary : widget.theme.divider,
-                      ),
-                      color: _showCodeInput ? primary.withOpacity(0.05) : null,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          Icons.keyboard_rounded,
-                          size: 16,
-                          color: _showCodeInput
-                              ? primary
-                              : widget.theme.textSecondary,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          LocaleService.current.enterCode,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: _showCodeInput
-                                ? primary
-                                : widget.theme.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (_showCodeInput) ...[
-            const SizedBox(height: 16),
-            TextField(
-              controller: _codeController,
-              textCapitalization: TextCapitalization.characters,
-              maxLength: 6,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 8,
-                color: primary,
-              ),
-              decoration: InputDecoration(
-                counterText: '',
-                hintText: '------',
-                hintStyle: TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 8,
-                  color: widget.theme.textMuted,
-                ),
-                filled: true,
-                fillColor: primary.withOpacity(0.04),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide(
-                    color: _codeError
-                        ? Colors.red.shade300
-                        : primary.withOpacity(0.15),
-                  ),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide(
-                    color: _codeError
-                        ? Colors.red.shade300
-                        : primary.withOpacity(0.15),
-                  ),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide(color: primary, width: 2),
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  vertical: 16,
-                  horizontal: 20,
-                ),
-              ),
-              onChanged: (_) {
-                if (_codeError) setState(() => _codeError = false);
-              },
-            ),
-            if (_codeError)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  LocaleService.current.invalidCodeTryAgain,
-                  style: TextStyle(fontSize: 12, color: Colors.red.shade400),
-                ),
-              ),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton(
-                onPressed: _submitCode,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: primary,
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  elevation: 0,
-                ),
-                child: Text(
-                  LocaleService.current.joinGroup,
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _glassCard({required Widget child}) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: widget.theme.isDark
-            ? widget.theme.cardSurface
-            : const Color(0xC7FFFFFF),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: widget.theme.isDark
-              ? widget.theme.cardBorder
-              : const Color(0x99FFFFFF),
-        ),
-      ),
-      child: child,
-    );
-  }
-
-  Widget _outlineButton({
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: 44,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: widget.theme.divider),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 16, color: widget.theme.textSecondary),
-            const SizedBox(width: 8),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: widget.theme.textSecondary,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // ═══════════════════════════════════════════════════
-  //  THEMED HELPERS
-  // ═══════════════════════════════════════════════════
-
-  Widget _themedCard({required Widget child}) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: widget.theme.cardSurface,
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: widget.theme.cardBorder, width: 0.5),
-      ),
-      child: child,
-    );
-  }
-
-  /// Показывает 6 ячеек с символами кода. Если код пустой — пульсирующий
-  /// скелетон (код ещё генерируется на сервере).
-  Widget _buildCodeCells({
-    required String code,
-    required Color color,
-    double cellWidth = 40,
-    double cellHeight = 50,
-    double fontSize = 20,
-  }) {
-    if (code.isEmpty) {
-      return AnimatedBuilder(
-        animation: _pulseController,
-        builder: (context, _) {
-          final alpha = 0.04 + _pulseController.value * 0.09;
-          return Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: List.generate(6, (_) {
-              return Container(
-                width: cellWidth,
-                height: cellHeight,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: alpha),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: color.withValues(alpha: (alpha * 2).clamp(0.0, 1.0)),
-                  ),
-                ),
-              );
-            }),
-          );
-        },
-      );
-    }
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: code.split('').map((ch) {
-        return Container(
-          width: cellWidth,
-          height: cellHeight,
-          margin: const EdgeInsets.symmetric(horizontal: 3),
-          decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: color.withValues(alpha: 0.12)),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            ch,
-            style: TextStyle(
-              fontSize: fontSize,
-              fontWeight: FontWeight.w800,
-              color: color,
-            ),
-          ),
-        );
-      }).toList(),
-    );
-  }
-
   void _openChat({UnfoldSourceState? from}) {
     // Пары ещё нет — чат пуст и сообщение из него не уходит: `ChatService.send`
     // выходит на пустом `groupId`, и человек получает «Не удалось отправить»
@@ -2616,143 +1258,50 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     });
   }
 
-  Widget _buildChatButton() {
-    return GestureDetector(
-      onTap: _openChat,
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: widget.theme.heroGradient,
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          children: [
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                const Icon(
-                  Icons.chat_bubble_rounded,
-                  color: Colors.white,
-                  size: 24,
-                ),
-                // Красная точка непрочитанных
-                Positioned(
-                  right: -3,
-                  top: -3,
-                  child: StableStreamBuilder<bool>(
-                    create: () => ChatService.instance.watchHasUnread(
-                      widget.pairData.pairId,
-                    ),
-                    keys: [widget.pairData.pairId],
-                    builder: (context, snap) {
-                      if (snap.data != true) return const SizedBox.shrink();
-                      return Container(
-                        width: 11,
-                        height: 11,
-                        decoration: BoxDecoration(
-                          color: Colors.redAccent,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: Colors.white, width: 1.5),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Text(
-                LocaleService.current.chatTitle,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            const Icon(
-              Icons.arrow_forward_ios_rounded,
-              color: Colors.white70,
-              size: 16,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _actionTile({
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: 72,
-        decoration: BoxDecoration(
-          color: widget.theme.cardSurface,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: widget.theme.cardBorder, width: 0.5),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 22, color: primary),
-            const SizedBox(height: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: widget.theme.textSecondary,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildCodeInput() {
     return TextField(
       controller: _codeController,
       textCapitalization: TextCapitalization.characters,
-      maxLength: 6,
+      autocorrect: false,
+      enableSuggestions: false,
+      textInputAction: TextInputAction.done,
+      inputFormatters: [_formatter],
+      onSubmitted: (_) => _submitCode(),
+      enabled: !_submitting,
       textAlign: TextAlign.center,
       style: TextStyle(
         fontSize: 22,
         fontWeight: FontWeight.w800,
-        letterSpacing: 8,
+        letterSpacing: 2,
         color: primary,
       ),
       decoration: InputDecoration(
         counterText: '',
         hintText: '------',
+        errorText: _codeError,
+        errorMaxLines: 5,
         hintStyle: TextStyle(
           fontSize: 22,
           fontWeight: FontWeight.w800,
-          letterSpacing: 8,
+          letterSpacing: 2,
           color: widget.theme.textMuted,
         ),
         filled: true,
-        fillColor: primary.withOpacity(0.04),
+        fillColor: primary.withValues(alpha: 0.04),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide(
-            color: _codeError ? Colors.red.shade300 : primary.withOpacity(0.12),
+            color: _codeError != null
+                ? Colors.red.shade300
+                : primary.withValues(alpha: 0.12),
           ),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide(
-            color: _codeError ? Colors.red.shade300 : primary.withOpacity(0.12),
+            color: _codeError != null
+                ? Colors.red.shade300
+                : primary.withValues(alpha: 0.12),
           ),
         ),
         focusedBorder: OutlineInputBorder(
@@ -2765,33 +1314,10 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
         ),
       ),
       onChanged: (_) {
-        if (_codeError) setState(() => _codeError = false);
+        if (_codeError != null) setState(() => _codeError = null);
       },
     );
   }
-
-  Widget _avatarFallback(String name, double size) {
-    final initial = name.firstGraphemeUpper('?');
-    return Container(
-      width: size,
-      height: size,
-      color: widget.theme.cardSurface,
-      child: Center(
-        child: Text(
-          initial,
-          style: TextStyle(
-            fontSize: size * 0.4,
-            fontWeight: FontWeight.w700,
-            color: primary,
-          ),
-        ),
-      ),
-    );
-  }
-
-  // ═══════════════════════════════════════════════════
-  //  ACTIONS
-  // ═══════════════════════════════════════════════════
 
   Future<void> _submitCode() async {
     // Один код — один запрос. Diplink присылает его дважды (поток
@@ -2801,40 +1327,68 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     // собирал пару, остальные натыкались на уже использованный код, и их ошибка
     // ложилась поверх успеха — человек читал «Код не найден» при собранной паре.
     if (_submitting) return;
-    _submitting = true;
+    setState(() {
+      _submitting = true;
+      _codeError = null;
+    });
     try {
       await _submitCodeOnce();
     } finally {
-      _submitting = false;
+      if (mounted) setState(() => _submitting = false);
     }
   }
 
   Future<void> _submitCodeOnce() async {
     final code = normalizeInviteCode(_codeController.text);
-    if (pair.isSelfCode(code)) {
-      setState(() => _codeError = true);
-      _showSnack(LocaleService.current.cantInviteSelf);
+    final s = LocaleService.current;
+    if (!isInviteCode(code)) {
+      _reportCodeError(s.invalidCodeTryAgain);
       return;
     }
-    final ok = await pair.acceptCode(code);
-    // После await экран мог уйти (при успешном коннекте приложение само
-    // переключается с этого экрана) → setState на размонтированном State падает
-    // (_element! == null внутри setState).
-    if (!mounted) return;
-    if (ok) {
-      setState(() {});
-      _showSnack('\u{1F389} ${_getConnectedSuccessMessage()}');
-    } else {
-      setState(() => _codeError = true);
-      // Показываем реальную причину (истёкшая сессия, свой код, группа полна),
-      // а не всегда «код не найден» — иначе диагностировать нечего.
-      final msg = pair.lastAcceptMessage;
-      _showSnack(
-        (msg != null && msg.isNotEmpty)
-            ? msg
-            : LocaleService.current.codeNotFound,
-      );
+    if (pair.isSelfCode(code)) {
+      _reportCodeError(s.cantInviteSelf);
+      return;
     }
+    final source = pair;
+    final connection = source.manager.activeConnection;
+    ForkE2E.rememberFragment(code, _formatter.fragmentFor(code));
+    final bool ok;
+    try {
+      ok = await source.acceptCode(code);
+    } catch (_) {
+      if (mounted &&
+          pair == source &&
+          pair.manager.activeConnection == connection) {
+        _reportCodeError(
+          ruEn(
+            'Не удалось подключиться. Проверьте соединение и повторите.',
+            'Could not connect. Check your connection and try again.',
+          ),
+        );
+      }
+      return;
+    }
+    if (!mounted || source != pair) return;
+    if (ok) {
+      setState(_resetCodeInput);
+      _showSnack(_getConnectedSuccessMessage());
+      return;
+    }
+    if (pair.manager.activeConnection != connection) return;
+    // Второе место — заявка, успешная отправка ещё не создаёт пару.
+    if (pair.awaitingApproval && pair.manager.lastAcceptWaitingCode == code) {
+      setState(_resetCodeInput);
+      if (_invitationScroll.hasClients) _invitationScroll.jumpTo(0);
+      if (pair.isPaired) _showSnack(s.waitingPendingTitle);
+      return;
+    }
+    final msg = pair.lastAcceptMessage;
+    _reportCodeError(msg != null && msg.isNotEmpty ? msg : s.codeNotFound);
+  }
+
+  void _reportCodeError(String message) {
+    setState(() => _codeError = message);
+    if (!_showCodeInput || pair.isPaired) _showSnack(message);
   }
 
   void _showSnack(String msg) {
@@ -2872,138 +1426,37 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
       );
       return;
     }
-    // QR кодирует прямой deep link (loveapp://invite/CODE): скан камерой
-    // открывает приложение сразу. Внутренний сканнер тоже парсит '/invite/'.
+    // Прямую ссылку с фрагментом E2E сканер разбирает локально.
     final qrData = pair.inviteDeepLink;
-    final cs = ProfileTheme.themeFor(widget.theme).colorScheme;
-    final s = LocaleService.current;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: false,
-      backgroundColor: cs.surfaceContainerLow,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(36)),
-      ),
-      builder: (sheetCtx) => SafeArea(
-        top: false,
-        // На маленьком экране код с кнопками ниже края листа: листаются.
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 14, 24, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              sheetHandle(cs),
-              sheetHeader(cs, s.scanToConnect),
-              // QR: круглые модули и глаза в цвете темы; светлая подложка +
-              // отступ (quiet zone) и коррекция M — чтобы стилизация не мешала
-              // скану.
-              Center(
-                child: Container(
-                  padding: const EdgeInsets.all(18),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(28),
-                  ),
-                  child: QrImageView(
-                    data: qrData,
-                    version: QrVersions.auto,
-                    size: 232,
-                    backgroundColor: Colors.white,
-                    errorCorrectionLevel: QrErrorCorrectLevel.M,
-                    padding: EdgeInsets.zero,
-                    eyeStyle: QrEyeStyle(
-                      eyeShape: QrEyeShape.circle,
-                      color: cs.primary,
-                    ),
-                    dataModuleStyle: QrDataModuleStyle(
-                      dataModuleShape: QrDataModuleShape.circle,
-                      color: cs.primary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 22),
-              Text(
-                shownCode,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontFamily: 'Unbounded',
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
-                  fontVariations: const [FontVariation('wght', 800)],
-                  color: cs.primary,
-                  letterSpacing: 6,
-                ),
-              ),
-              const SizedBox(height: 24),
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 54,
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          // iPad: origin ДО await, иначе share-лист не откроется.
-                          final origin = shareOriginFromContext(context);
-                          if (pair.inviteLink.isEmpty) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text(s.inviteCodeNotReady)),
-                            );
-                            return;
-                          }
-                          await Share.share(
-                            s.joinMeLinkText(pair.inviteLink),
-                            subject: s.loveAppInvitation,
-                            sharePositionOrigin: origin,
-                          );
-                        },
-                        icon: const Icon(Icons.share_rounded, size: 20),
-                        label: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(s.share, maxLines: 1, softWrap: false),
-                        ),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: cs.primary,
-                          side: BorderSide(color: cs.outlineVariant),
-                          shape: const StadiumBorder(),
-                          textStyle: const TextStyle(
-                            fontFamily: 'Onest',
-                            fontWeight: FontWeight.w700,
-                            fontVariations: const [FontVariation('wght', 700)],
-                            fontSize: 15,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: SizedBox(
-                      height: 54,
-                      child: FilledButton(
-                        onPressed: () => Navigator.of(sheetCtx).pop(),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: cs.primary,
-                          foregroundColor: cs.onPrimary,
-                          shape: const StadiumBorder(),
-                          textStyle: const TextStyle(
-                            fontFamily: 'Onest',
-                            fontWeight: FontWeight.w700,
-                            fontVariations: const [FontVariation('wght', 700)],
-                            fontSize: 15,
-                          ),
-                        ),
-                        child: Text(s.done),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+    final conn = pair.manager.activeConnection;
+    final groupId = pair.pairId;
+    bool valid() =>
+        mounted &&
+        conn == pair.manager.activeConnection &&
+        groupId == pair.pairId &&
+        shownCode == _shownCode &&
+        !_generating;
+    showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => InvitationQr(
+        pair: pair,
+        code: shownCode,
+        data: qrData,
+        isCurrent: valid,
+        onShare: () async {
+          if (!valid()) return;
+          final link = pair.inviteLink;
+          final s = LocaleService.current;
+          if (link.isEmpty) {
+            _showSnack(s.inviteCodeNotReady);
+            return;
+          }
+          await _shareInvite(
+            s.joinMeLinkText(link),
+            subject: s.loveAppInvitation,
+            sharePositionOrigin: shareOriginFromContext(sheetCtx),
+          );
+        },
       ),
     );
   }
@@ -3018,6 +1471,7 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
     );
 
     if (code != null && mounted) {
+      _formatter.clear();
       _codeController.text = code;
       _showCodeInput = true;
       setState(() {});
@@ -3146,250 +1600,140 @@ class _ConnectPartnerScreenState extends State<ConnectPartnerScreen>
 
   Future<void> _showRenameDialog(GroupMember member) async {
     final current = NicknameService.instance.get(member.uid);
+    final groupId = pair.pairId;
     final name = await AppDialog.prompt(
       context,
       title: LocaleService.current.renamePartner,
       label: LocaleService.current.renamePartnerHint,
       hint: member.name,
       initial: current,
+      resetLabel: ruEn('Вернуть имя партнёра', 'Restore original name'),
       confirmLabel: LocaleService.current.save,
       maxLength: 30,
     );
-    if (name == null) return;
-    await pair.setNickname(member.uid, name);
+    if (name == null || !_isCurrent(groupId, member.uid)) return;
+    if (name.isEmpty) {
+      await pair.clearNickname(member.uid);
+    } else {
+      await pair.setNickname(member.uid, name);
+    }
     if (mounted) setState(() {});
   }
 
-  /// Что можно сделать со связью: переименовать партнёра или расстаться.
-  ///
-  /// Появился потому, что удаление висело прямо на удержании пилюли: зажал —
-  /// и следующим касанием пары нет. Теперь удержание открывает список, а
-  /// удаление остаётся вторым шагом с именем того, кого теряешь.
-  Future<void> _showConnectionActions(Connection conn) async {
-    final cs = ProfileTheme.themeFor(widget.theme).colorScheme;
-    final s = LocaleService.current;
-    final partner = conn.partners.firstOrNull;
+  Future<void> _showConnectionActions() async {
+    if (_disconnecting) return;
+    final conn = pair.manager.activeConnection;
+    if (conn == null || conn.isSolo) return;
+    final groupId = pair.pairId;
+    final partner = pair.partners.firstOrNull;
+    final uid = partner?.uid ?? '';
     final name = partner == null
-        ? s.waiting
-        : NicknameService.instance.resolve(partner.uid, partner.name);
-
-    await showAppSheet<void>(
+        ? connectionName(conn)
+        : pair.displayNameOf(partner);
+    final connected = pair.isPaired && !pair.waitingMode;
+    final action = await chooseConnectionAction(
       context,
-      builder: (sheetCtx) => SheetScaffold(
-        title: name,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (partner != null)
-                ListTile(
-                  shape: const StadiumBorder(),
-                  leading: CircleAvatar(
-                    backgroundColor: cs.secondaryContainer,
-                    child: Icon(
-                      Icons.edit_rounded,
-                      size: 20,
-                      color: cs.onSecondaryContainer,
-                    ),
-                  ),
-                  title: Text(
-                    s.renamePartner,
-                    style: TextStyle(
-                      fontFamily: 'Onest',
-                      fontSize: 15.5,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  onTap: () {
-                    Navigator.of(sheetCtx).pop();
-                    _showRenameDialog(partner);
-                  },
-                ),
-              ListTile(
-                shape: const StadiumBorder(),
-                leading: CircleAvatar(
-                  backgroundColor: cs.errorContainer,
-                  child: Icon(
-                    Icons.link_off_rounded,
-                    size: 20,
-                    color: cs.onErrorContainer,
-                  ),
-                ),
-                title: Text(
-                  s.deleteConnectionAction,
-                  style: TextStyle(
-                    fontFamily: 'Onest',
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w600,
-                    color: cs.error,
-                  ),
-                ),
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  _confirmDeleteConnection(conn.id, name: name);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
+      name: name,
+      connected: connected,
+      canRename: connected && uid.isNotEmpty,
+      canInvite: pair.canInviteMore,
+      canRemove: pair.manager.connections.length > 1,
     );
+    if (!mounted ||
+        action == null ||
+        pair.manager.activeConnection != conn ||
+        pair.pairId != groupId ||
+        (pair.partners.firstOrNull?.uid ?? '') != uid ||
+        (pair.isPaired && !pair.waitingMode) != connected) {
+      return;
+    }
+    switch (action) {
+      case ConnectionAction.rename:
+        await _renamePartnerByUid(uid);
+      case ConnectionAction.relationship:
+        _editRelationship();
+      case ConnectionAction.qr:
+        _showQRDialog();
+      case ConnectionAction.invite:
+        if (pair.canInviteMore) await _showInviteMoreSheet();
+      case ConnectionAction.disconnect:
+        await _showUnpairDialog();
+      case ConnectionAction.remove:
+        await _confirmDeleteConnection(conn.id, name: name);
+    }
   }
 
-  void _confirmDeleteConnection(String connectionId, {String name = ''}) {
-    final cs = ProfileTheme.themeFor(widget.theme).colorScheme;
-    showModalSheet(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: false,
-      backgroundColor: cs.surfaceContainerLow,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(36)),
-      ),
-      builder: (sheetCtx) {
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 14, 24, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 26),
-                    decoration: BoxDecoration(
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.35),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                Center(
-                  child: Container(
-                    width: 78,
-                    height: 78,
-                    decoration: BoxDecoration(
-                      color: cs.errorContainer,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Icons.link_off_rounded,
-                      size: 38,
-                      color: cs.onErrorContainer,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 22),
-                Text(
-                  name.isEmpty
-                      ? LocaleService.current.deleteConnection
-                      : LocaleService.current.deleteConnectionWith.replaceAll(
-                          '{name}',
-                          name,
-                        ),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontFamily: 'Unbounded',
-                    fontWeight: FontWeight.w700,
-                    fontVariations: const [FontVariation('wght', 700)],
-                    fontSize: 23,
-                    height: 1.15,
-                    color: cs.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  LocaleService.current.deleteConnectionDesc,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontFamily: 'Onest',
-                    fontVariations: const [FontVariation('wght', 400)],
-                    fontSize: 15,
-                    height: 1.42,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 28),
-                SizedBox(
-                  height: 56,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: cs.error,
-                      foregroundColor: cs.onError,
-                      shape: const StadiumBorder(),
-                      textStyle: const TextStyle(
-                        fontFamily: 'Onest',
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        fontVariations: const [FontVariation('wght', 700)],
-                      ),
-                    ),
-                    // Закрываем ДО сетевого removeConnection: после pop кнопки
-                    // нет — двойной тап и лишний pop нижнего экрана невозможны.
-                    onPressed: () async {
-                      Navigator.of(sheetCtx).pop();
-                      final ok = await pair.manager.removeConnection(
-                        connectionId,
-                      );
-                      if (!mounted) return;
-                      // fork (UX A12): сервер не распустил пару — связь цела.
-                      if (!ok) {
-                        _showSnack(_unpairFailed);
-                        return;
-                      }
-                      _resetCodeInput();
-                      setState(() {});
-                      _showSnack(LocaleService.current.connectionRemoved);
-                    },
-                    child: Text(LocaleService.current.delete),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  height: 56,
-                  child: TextButton(
-                    style: TextButton.styleFrom(
-                      foregroundColor: cs.onSurfaceVariant,
-                      shape: const StadiumBorder(),
-                      textStyle: const TextStyle(
-                        fontFamily: 'Onest',
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        fontVariations: const [FontVariation('wght', 600)],
-                      ),
-                    ),
-                    onPressed: () => Navigator.of(sheetCtx).pop(),
-                    child: Text(LocaleService.current.cancel),
-                  ),
-                ),
-              ],
+  Future<void> _confirmDeleteConnection(
+    String connectionId, {
+    String name = '',
+  }) async {
+    final s = LocaleService.current;
+    final conn = pair.manager.activeConnection;
+    if (conn == null || conn.isSolo || conn.id != connectionId) return;
+    final groupId = pair.pairId;
+    final waiting = pair.waitingMode;
+    final confirmed = await AppDialog.confirm(
+      context,
+      title: name.isEmpty
+          ? s.deleteConnection
+          : s.deleteConnectionWith.replaceAll('{name}', name),
+      message: waiting
+          ? s.waitingCancelHint
+          : ruEn(
+              'Код приглашения для этой связи больше не будет доступен на устройстве.',
+              'This invitation code will no longer be available on this device.',
             ),
-          ),
-        );
-      },
+      confirmLabel: s.delete,
+      destructive: true,
     );
+    // Someone may have just accepted the invitation while this sheet was open.
+    if (!confirmed ||
+        !mounted ||
+        conn != pair.manager.activeConnection ||
+        groupId != pair.pairId ||
+        waiting != pair.waitingMode ||
+        (pair.isPaired && !waiting)) {
+      return;
+    }
+    final ok = await pair.manager.removeConnection(connectionId);
+    if (!mounted) return;
+    if (!ok) {
+      _showSnack(_unpairFailed);
+      return;
+    }
+    setState(_resetCodeInput);
+    _showSnack(s.connectionRemoved);
   }
 
   Future<void> _showUnpairDialog() async {
+    if (_disconnecting) return;
+    final groupId = pair.pairId;
+    final partner = pair.partners.firstOrNull;
+    final uid = partner?.uid ?? '';
+    final name = partner == null
+        ? pair.partnerName
+        : pair.displayNameOf(partner);
     final ok = await AppDialog.confirm(
       context,
       title: LocaleService.current.disconnectQuestion,
       // fork (UX A12): говорим и про историю пары — она в новую пару не
       // переедет, а вернуть распавшуюся пару нельзя.
       message:
-          '${LocaleService.current.disconnectDesc}\n\n${ruEn('Переписка, воспоминания и рисунки этой пары перестанут открываться в приложении — у вас и у партнёра. С новой парой всё начнётся заново.', 'Chat, memories and drawings of this pair will no longer open in the app — for you and your partner. A new pair starts from scratch.')}',
+          '$name\n\n${LocaleService.current.disconnectDesc}\n\n${ruEn('Переписка, воспоминания и рисунки этой пары перестанут открываться в приложении — у вас и у партнёра. С новой парой всё начнётся заново.', 'Chat, memories and drawings of this pair will no longer open in the app — for you and your partner. A new pair starts from scratch.')}',
       confirmLabel: LocaleService.current.disconnect,
       destructive: true,
     );
-    if (!ok || !mounted) return;
-    final done = await pair.unpair(); // fork (UX A12)
-    if (!mounted) return;
-    if (!done) _showSnack(_unpairFailed);
-    setState(() {});
+    if (!mounted || !ok || _disconnecting || !_isCurrent(groupId, uid)) return;
+    setState(() => _disconnecting = true);
+    try {
+      final done = await pair.unpair(); // fork (UX A12)
+      if (!_isCurrent(groupId, uid)) return;
+      if (!done) _showSnack(_unpairFailed);
+    } catch (_) {
+      if (_isCurrent(groupId, uid)) _showSnack(_unpairFailed);
+    } finally {
+      if (mounted) setState(() => _disconnecting = false);
+    }
   }
 
   /// fork (UX A12): пара не распалась — и это видно, а не «свободен» молча.
@@ -3412,27 +1756,13 @@ class QRScannerScreen extends StatefulWidget {
 class _QRScannerScreenState extends State<QRScannerScreen> {
   bool _codeDetected = false;
 
-  /// Камера не поднялась: нет разрешения, занята другим приложением, нет самой
-  /// камеры. Показываем понятное окно вместо чёрного экрана.
-  bool _cameraFailed = false;
-
-  /// Строка из кода: сканер отдаёт либо шесть символов, либо ссылку-приглашение.
+  /// Сканер отдаёт короткий код или ссылку с фрагментом E2E.
   void _onScanned(String raw) {
     if (_codeDetected) return;
-    var code = raw;
-    if (raw.contains('/invite/')) {
-      code = raw.split('/invite/').last;
-    }
-    // fork: секрет приглашения во фрагменте (E2E.md §6.2) — в E2E, не в код.
-    final hash = code.indexOf('#');
-    if (hash >= 0) {
-      ForkE2E.rememberFragment(
-        code.substring(0, hash),
-        code.substring(hash + 1),
-      );
-      code = code.substring(0, hash);
-    }
-    if (code.length != 6) return;
+    final invite = Invitation.parse(raw);
+    if (invite == null) return;
+    final code = invite.code;
+    ForkE2E.rememberFragment(code, invite.fragment);
     _codeDetected = true;
     Navigator.pop(context, code.toUpperCase());
   }
@@ -3456,25 +1786,15 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
           style: const TextStyle(color: Colors.white),
         ),
       ),
-      body: _framed(_scanner()),
-    );
-  }
-
-  /// Камера плюс окно наведения. Рамка одна на оба движка: читают они одну и
-  /// ту же область кадра, и человеку разница между ними видна быть не должна.
-  Widget _framed(Widget camera) {
-    if (_cameraFailed) return _unavailable();
-    return Stack(
-      fit: StackFit.expand,
-      children: [camera, const QrViewfinder()],
+      body: _scanner(),
     );
   }
 
   Widget _unavailable() {
     final s = LocaleService.current;
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -3537,8 +1857,7 @@ class _QRScannerScreenState extends State<QRScannerScreen> {
         final size = constraints.biggest;
         final side = size.shortestSide * kQrWindowFraction;
         return MobileScanner(
-          // ML Kit тоже читает только окно наведения: рамка на экране одна, и
-          // вести себя оба движка обязаны одинаково.
+          overlayBuilder: (_, _) => const QrViewfinder(),
           scanWindow: Rect.fromCenter(
             center: Offset(size.width / 2, size.height / 2),
             width: side,

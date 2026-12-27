@@ -4,7 +4,6 @@ import '../../../fork/ui/feedback.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import '../../../models/connection.dart';
 import '../../../models/symbol_catalog.dart';
 import '../../../models/pair_data.dart';
 import '../../../services/locale_service.dart';
@@ -229,6 +228,13 @@ void showRelationshipTypeSheet(
 }) {
   final cs = ProfileTheme.themeFor(theme).colorScheme;
   final s = LocaleService.current;
+  final origin = pair.manager.activeConnection;
+  final groupId = pair.pairId;
+  bool current() =>
+      context.mounted &&
+      pair.manager.activeConnection == origin &&
+      pair.pairId == groupId;
+
   showModalSheet(
     context: context,
     isScrollControlled: true,
@@ -245,6 +251,10 @@ void showRelationshipTypeSheet(
           String label = '',
           String emoji = '',
         }) {
+          if (!current()) {
+            Navigator.of(sheetCtx).pop();
+            return;
+          }
           pair.setRelationshipType(type, label: label, emoji: emoji);
           Navigator.of(sheetCtx).pop();
           onChanged();
@@ -340,11 +350,12 @@ void showRelationshipTypeSheet(
                                   confirmLabel: s.delete,
                                   destructive: true,
                                 );
-                                if (!ok || !ctx.mounted) return;
+                                if (!ok || !ctx.mounted || !current()) return;
                                 if (pair.relationshipType ==
                                         RelationshipType.custom &&
-                                    pair.relationshipLabel == entry['label'])
+                                    pair.relationshipLabel == entry['label']) {
                                   return;
+                                }
                                 try {
                                   await pair.deleteCustomRelationshipType(
                                     entry['id'] ?? '',
@@ -367,6 +378,7 @@ void showRelationshipTypeSheet(
                   PressableScale(
                     onTap: () {
                       Navigator.of(sheetCtx).pop();
+                      if (!current()) return;
                       showAddCustomRelTypeSheet(
                         context,
                         pair: pair,
@@ -423,6 +435,13 @@ void showAddCustomRelTypeSheet(
 }) {
   final cs = ProfileTheme.themeFor(theme).colorScheme;
   final s = LocaleService.current;
+  final origin = pair.manager.activeConnection;
+  final groupId = pair.pairId;
+  bool current() =>
+      context.mounted &&
+      pair.manager.activeConnection == origin &&
+      pair.pairId == groupId;
+
   final labelCtrl = TextEditingController();
   // Пустая строка — выбран значок из списка ниже; иначе имя значка из полного
   // набора Material Symbols, выбранное поиском.
@@ -553,13 +572,17 @@ void showAddCustomRelTypeSheet(
                       textStyle: const TextStyle(
                         fontFamily: 'Onest',
                         fontWeight: FontWeight.w700,
-                        fontVariations: const [FontVariation('wght', 700)],
+                        fontVariations: [FontVariation('wght', 700)],
                         fontSize: 16,
                       ),
                     ),
                     onPressed: () async {
                       final label = labelCtrl.text.trim();
                       if (label.isEmpty) return;
+                      if (!current()) {
+                        Navigator.of(sheetCtx).pop();
+                        return;
+                      }
                       await pair.addCustomRelationshipType(
                         label,
                         customSymbol.isEmpty
@@ -571,7 +594,7 @@ void showAddCustomRelTypeSheet(
                       // check operator used on a null value» — это одна из
                       // самых частых записей в панели крашей.
                       if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                      if (!context.mounted) return;
+                      if (!context.mounted || !current()) return;
                       onChanged();
                       showRelationshipTypeSheet(
                         context,
