@@ -93,6 +93,7 @@ class WidgetScreen extends StatefulWidget {
   final TimerService timerService;
   final MascotService mascotService;
   final AppTheme theme;
+  final HomeWidgetService? photoStore;
 
   /// Открыт по тапу на парный виджет рабочего стола — сразу разворачиваем
   /// карточку «Парный виджет» и прокручиваем к ней (правка фото/музыки и т.д.).
@@ -107,6 +108,7 @@ class WidgetScreen extends StatefulWidget {
     required this.timerService,
     required this.mascotService,
     required this.theme,
+    this.photoStore,
     this.openPairEditorOnStart = false,
   });
 
@@ -123,6 +125,8 @@ class _WidgetScreenState extends State<WidgetScreen>
   ColorScheme get _cs => ProfileTheme.themeFor(_t).colorScheme;
   PreviewStyle get _ps => PreviewStyle(_cs);
   WidgetService get _ws => widget.widgetService;
+  HomeWidgetService get _photoStore =>
+      widget.photoStore ?? HomeWidgetService.instance;
 
   /// Текст заметки на двоих — тот самый, что лежит на рабочем столе.
   ///
@@ -207,7 +211,10 @@ class _WidgetScreenState extends State<WidgetScreen>
   bool _isLoadingPhotoGrid = false;
 
   // Фото-виджет (личный) и Фото партнёра — две независимые карточки
-  bool _savePhotoAsMemory = true;
+  // Пока настройка этой пары не прочитана, не публикуем копию в ленту.
+  bool? _savePhotoAsMemory;
+  late String _boundGroup;
+  int _groupRevision = 0;
 
   /// Подмешивать в «Фото партнёра» его снимки из заданий дня.
   bool _partnerTaskPhotos = false;
@@ -250,6 +257,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   @override
   void initState() {
     super.initState();
+    _boundGroup = _pair.pairId;
     WidgetsBinding.instance.addObserver(this);
     _pair.addListener(_onDataChanged);
     _ws.addListener(_onDataChanged);
@@ -298,51 +306,44 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _loadAllInitialPrefs() async {
+    final revision = _groupRevision;
     final hws = HomeWidgetService.instance;
 
+    // У обновлений списка свой счётчик. Возврат из лаунчера или обычное
+    // сообщение сервиса не отменяет загрузку настроек группы.
+    unawaited(_loadPhotoDayPrefs());
+    unawaited(_loadPhotoDayWidgets());
     final pinSupportedFuture = _checkPinSupportSilent();
     final timerIdFuture = _loadWidgetTimerIdSilent();
     final lockScreenFuture = hws.getLockScreenMoodEnabled();
-    final photoGridCount = _ws.myData?.photoGridCount ?? 1;
-    final photoDaySaveFuture = hws.getPhotoDaySaveMemory(_pair.pairId);
-    final photoDayWidgetsFuture = _loadPhotoDayWidgetsSilent();
+    final photoGridCount = _currentWidgetData?.photoGridCount ?? 1;
     final statsFuture = _loadStatsSilent();
     final daysPhotosFuture = hws.isDaysCounterPhotosEnabled(
       groupId: _pair.pairId,
     );
-    final taskPhotosFuture = hws.getPartnerTaskPhotos();
 
     final results = await Future.wait([
       pinSupportedFuture,
       timerIdFuture,
       lockScreenFuture,
-      photoDaySaveFuture,
-      photoDayWidgetsFuture,
       statsFuture,
       daysPhotosFuture,
     ]);
 
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
     final canPin = results[0] as bool;
     final timerId = results[1] as String?;
     final lockEnabled = results[2] as bool;
-    final photoDaySave = results[3] as bool;
-    final photoDayState = results[4] as PhotoDayWidgets;
-    final statsState = results[5] as Map<String, dynamic>;
-    final daysPhotos = results[6] as bool;
-    final taskPhotos = await taskPhotosFuture;
-    if (!mounted) return;
+    final statsState = results[3] as Map<String, dynamic>;
+    final daysPhotos = results[4] as bool;
 
     setState(() {
       _canPinWidgets = canPin;
       _widgetTimerId = timerId;
       _lockScreenMoodEnabled = lockEnabled;
-      _savePhotoAsMemory = photoDaySave;
       _daysPhotosEnabled = daysPhotos;
-      _partnerTaskPhotos = taskPhotos;
       _photoGridCount = photoGridCount;
-      _photoDay = photoDayState;
       _memoriesCount = statsState['memoriesCount'] as int?;
       _drawingsCount = statsState['drawingsCount'] as int?;
       _missYouCount = statsState['missYouCount'] as int?;
@@ -352,16 +353,18 @@ class _WidgetScreenState extends State<WidgetScreen>
 
     // Post-setState async operations
     await MoodNotificationService.instance.init();
+    if (!mounted || revision != _groupRevision) return;
     if (lockEnabled) await _syncLockScreenMoodWidget(true);
   }
 
   void _startMissYouListener() {
     _missYouSub?.cancel();
+    final revision = _groupRevision;
     final groupId = _pair.pairId;
     if (groupId.isEmpty) return;
     // Live-счётчик «Я скучаю» (сумма по паре) из PB — чтения бесплатны.
     _missYouSub = MissYouRepository().watchCounts(groupId).listen((counts) {
-      if (mounted) {
+      if (mounted && revision == _groupRevision) {
         setState(() {
           _missCounts = counts;
           _missYouCount = counts.values.fold<int>(0, (s, v) => s + v);
@@ -410,6 +413,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<PhotoDayWidgets> _loadPhotoDayWidgetsSilent() => PhotoDayWidgets.load(
+    service: _photoStore,
     pairId: _pair.pairId,
     selectedPersonal: _photoDay.selectedPersonal,
     selectedPartner: _photoDay.selectedPartner,
@@ -427,66 +431,54 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
   }
 
-  void _loadStats() {
+  // PairData меняет активную пару на том же объекте. Храним предыдущий
+  // идентификатор отдельно, а при A → B → A различаем два входа в A.
+  bool _rebindIfNeeded() {
+    final group = _pair.pairId;
+    if (_boundGroup == group) return false;
+    _boundGroup = group;
+    _groupRevision++;
+    _loadPhotoDayDebounce?.cancel();
     _missYouSub?.cancel();
-    final groupId = _pair.pairId;
-    if (groupId.isEmpty) {
-      if (mounted) {
-        setState(() {
-          _memoriesCount = 0;
-          _drawingsCount = 0;
-          _missYouCount = 0;
-        });
-      }
-      return;
-    }
-
-    // Денормализованные счётчики из group-дока PB.
-    PbDataService().loadGroupById(groupId).then((rec) {
-      if (rec == null || !mounted) return;
-      setState(() {
-        _memoriesCount = (rec.data['memories_count'] as num?)?.toInt() ?? 0;
-        _drawingsCount = (rec.data['drawings_count'] as num?)?.toInt() ?? 0;
-      });
-    });
-
-    // Live-счётчик «Я скучаю» (сумма по паре) из PB.
-    _missYouSub = MissYouRepository().watchCounts(groupId).listen((counts) {
-      if (mounted) {
-        setState(
-          () => _missYouCount = counts.values.fold<int>(0, (s, v) => s + v),
-        );
-      }
-    });
-  }
-
-  Future<void> _loadWidgetTimerId() async {
-    final prefs = await SharedPreferences.getInstance();
-    final id = prefs.getString(_widgetTimerKey);
-    if (mounted) setState(() => _widgetTimerId = id);
+    _photoDay = PhotoDayWidgets.empty;
+    _savePhotoAsMemory = null;
+    _partnerTaskPhotos = false;
+    _photoGridPaths = [];
+    _photoGridCount = 1;
+    _isLoadingPhotoGrid = false;
+    _widgetTimerId = null;
+    _daysPhotosEnabled = false;
+    _daysPhotosBusy = false;
+    _missCounts = const {};
+    _memoriesCount = _drawingsCount = _missYouCount = null;
+    _noteText = _noteAuthor = _noteAt = '';
+    _canvases = [];
+    unawaited(_loadNote());
+    unawaited(_loadCanvases());
+    unawaited(_loadAllInitialPrefs());
+    return true;
   }
 
   Future<void> _loadPhotoDayPrefs() async {
-    final hws = HomeWidgetService.instance;
-    final save = await hws.getPhotoDaySaveMemory(_pair.pairId);
-    final tasks = await hws.getPartnerTaskPhotos();
-
-    if (mounted) {
-      setState(() {
-        _savePhotoAsMemory = save;
-        _partnerTaskPhotos = tasks;
-      });
-    }
+    final revision = _groupRevision;
+    final save = await _photoStore.getPhotoDaySaveMemory(_boundGroup);
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _savePhotoAsMemory = save);
+    final tasks = await _photoStore.getPartnerTaskPhotos();
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _partnerTaskPhotos = tasks);
   }
 
   /// Включает снимки из заданий дня в «Фото партнёра» и сразу перерисовывает
   /// виджеты: иначе человек увидел бы их только через 15 минут.
   Future<void> _togglePartnerTaskPhotos(bool value) async {
+    final revision = _groupRevision;
     setState(() => _partnerTaskPhotos = value);
-    final hws = HomeWidgetService.instance;
+    final hws = _photoStore;
     await hws.setPartnerTaskPhotos(value);
-    if (_pair.pairId.isEmpty) return;
-    await hws.refreshPhotoOfDay(_pair.pairId);
+    if (!mounted || revision != _groupRevision || _boundGroup.isEmpty) return;
+    await hws.refreshPhotoOfDay(_boundGroup);
+    if (!mounted || revision != _groupRevision) return;
     await _ws.syncNow();
   }
 
@@ -501,31 +493,37 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _selectPhotoDayWidget(int widgetId) async {
-    final hws = HomeWidgetService.instance;
-    final group = _pair.pairId;
-    final kind = await hws.getPhotoDayWidgetKind(widgetId);
-    if (!mounted || group != _pair.pairId) return;
+    final revision = _groupRevision;
+    final kind = await _photoStore.getPhotoDayWidgetKind(widgetId);
+    if (!mounted || revision != _groupRevision) return;
     setState(
       () => _photoDay = _photoDay.select(widgetId, partner: kind == 'partner'),
     );
   }
 
   Future<void> _toggleSavePhotoAsMemory(bool value) async {
-    final hws = HomeWidgetService.instance;
-    await hws.setPhotoDaySaveMemory(_pair.pairId, value);
-    if (mounted) setState(() => _savePhotoAsMemory = value);
+    final previous = _savePhotoAsMemory;
+    if (previous == null) return;
+    final revision = _groupRevision;
+    setState(() => _savePhotoAsMemory = null);
+    try {
+      await _photoStore.setPhotoDaySaveMemory(_boundGroup, value);
+      if (!mounted || revision != _groupRevision) return;
+      setState(() => _savePhotoAsMemory = value);
+    } catch (_) {
+      if (!mounted || revision != _groupRevision) return;
+      setState(() => _savePhotoAsMemory = previous);
+      AppSnack.error(context, _s.carouselSaveFailed);
+    }
   }
 
-  String? get _partnerSharedPreviewPath {
-    final partnerUrls =
-        _ws.firstPartnerData?.photoForPartnerUrls ?? const <String>[];
-    if (partnerUrls.isNotEmpty) return partnerUrls.first;
-
-    final singleUrl = _ws.firstPartnerData?.photoForPartnerUrl;
-    if (singleUrl != null && singleUrl.isNotEmpty) return singleUrl;
-
-    return null;
-  }
+  // Сервис может ещё завершать отвязку предыдущей пары.
+  WidgetData? get _currentWidgetData =>
+      _ws.groupId == _boundGroup ? _ws.myData : null;
+  WidgetData? get _currentPartnerData =>
+      _ws.groupId == _boundGroup ? _ws.firstPartnerData : null;
+  String? get _partnerSharedPreviewPath =>
+      _currentPartnerData?.sharedPhotos.firstOrNull;
 
   Future<void> _toggleLockScreenMood(bool value) async {
     final hws = HomeWidgetService.instance;
@@ -555,7 +553,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerEntry = partnerEntries.isNotEmpty
         ? partnerEntries.first
         : null;
-    final myName = _ws.myData?.displayName ?? '';
+    final myName = _currentWidgetData?.displayName ?? '';
     final partnerName = _pair.partnerDisplayName;
 
     // iOS: HomeWidget (LockScreenMoodWidgetProvider)
@@ -587,7 +585,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     pair: _pair,
     theme: _t,
     widgets: _ws,
-    saveAsMemory: _savePhotoAsMemory,
+    saveAsMemory: _savePhotoAsMemory == true,
     select: _selectPhotoDayWidget,
     reload: _loadPhotoDayWidgets,
   );
@@ -615,16 +613,15 @@ class _WidgetScreenState extends State<WidgetScreen>
       _editPhotos((editor) => editor.clearForPartner());
 
   Future<void> _renamePhotoDayWidget(int widgetId, String nextName) async {
+    final revision = _groupRevision;
     final trimmedName = nextName.trim();
-    await HomeWidgetService.instance.setPhotoDayWidgetName(
-      widgetId,
-      trimmedName,
-    );
-    if (!mounted) return;
+    await _photoStore.setPhotoDayWidgetName(widgetId, trimmedName);
+    if (!mounted || revision != _groupRevision) return;
     setState(() => _photoDay = _photoDay.renamed(widgetId, trimmedName));
   }
 
   void _showPhotoDayWidgetNameEditor(int widgetId, int index) {
+    final revision = _groupRevision;
     _showTextEditor(
       title: _s.edit,
       hint: _s.name,
@@ -632,15 +629,20 @@ class _WidgetScreenState extends State<WidgetScreen>
           ? _photoDay.names[widgetId]!
           : _s.widgetSlotTitle(index),
       maxLength: 40,
-      onSave: (value) => _renamePhotoDayWidget(widgetId, value),
+      onSave: (value) => mounted && revision == _groupRevision
+          ? _renamePhotoDayWidget(widgetId, value)
+          : Future.value(),
     );
   }
 
   Future<void> _selectWidgetTimer(TimerItem timer) async {
+    final revision = _groupRevision;
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted || revision != _groupRevision) return;
     await prefs.setString(_widgetTimerKey, timer.id);
-    if (mounted) setState(() => _widgetTimerId = timer.id);
-    await HomeWidgetService.instance.syncTimer(timer, groupId: _pair.pairId);
+    if (!mounted || revision != _groupRevision) return;
+    setState(() => _widgetTimerId = timer.id);
+    await HomeWidgetService.instance.syncTimer(timer, groupId: _boundGroup);
   }
 
   Future<void> _pinWidget(String qualifiedName, {String? widgetType}) async {
@@ -730,13 +732,15 @@ class _WidgetScreenState extends State<WidgetScreen>
   @override
   void didUpdateWidget(WidgetScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.pairData.pairId != widget.pairData.pairId) {
-      // Сменилась группа — загружаем выбор таймера для новой группы
-      _loadWidgetTimerId();
-      _loadStats();
-      _loadPhotoDayPrefs();
-      _loadPhotoDayWidgets();
+    if (oldWidget.pairData != _pair) {
+      oldWidget.pairData.removeListener(_onDataChanged);
+      _pair.addListener(_onDataChanged);
     }
+    if (oldWidget.widgetService != _ws) {
+      oldWidget.widgetService.removeListener(_onDataChanged);
+      _ws.addListener(_onDataChanged);
+    }
+    _rebindIfNeeded();
     // Тап по парному виджету, когда вкладка «Виджеты» уже открыта (initState
     // не пересоздаётся) — ловим переход флага false→true.
     if (!oldWidget.openPairEditorOnStart && widget.openPairEditorOnStart) {
@@ -761,13 +765,16 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   void _onDataChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final changed = _rebindIfNeeded();
+    setState(() {});
+    if (changed) return;
     // Обновляем уведомление при изменении настроения
     if (_lockScreenMoodEnabled) {
       _syncLockScreenMoodWidget(true);
     }
     // Если изменились фото-сетки партнёра — обновляем нативный виджет
-    final partnerGridUrls = _ws.firstPartnerData?.photoGridUrls ?? [];
+    final partnerGridUrls = _currentPartnerData?.photoGridUrls ?? [];
     if (partnerGridUrls.isNotEmpty && _pair.pairId.isNotEmpty) {
       HomeWidgetService.instance.refreshPhotoGrid(_pair.pairId);
     }
@@ -866,8 +873,8 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildWidgetPreview() {
-    final my = _ws.myData ?? WidgetData(uid: '');
-    final partner = _ws.firstPartnerData ?? WidgetData(uid: '');
+    final my = _currentWidgetData ?? WidgetData(uid: '');
+    final partner = _currentPartnerData ?? WidgetData(uid: '');
 
     // Те же источники фото, что и в нативном виджете (_syncToNativeWidget).
     final myPhoto = WidgetService.pairPhotoOfMine(my);
@@ -1285,10 +1292,11 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Перечитать заметку: её правят и отсюда, и прямо с рабочего стола.
   Future<void> _loadNote() async {
+    final revision = _groupRevision;
     // Пара на первом кадре ещё может не приехать, поэтому есть запасной путь:
     // указатель, который пишет сам сервис виджетов.
     var g = _pair.pairId;
-    if (g.isEmpty) {
+    if (g.isEmpty && revision == 0) {
       g = await HomeWidget.getWidgetData<String>('note_latest_group') ?? '';
     }
     if (g.isEmpty) g = 'solo';
@@ -1296,7 +1304,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     final author =
         await HomeWidget.getWidgetData<String>('note_${g}_author') ?? '';
     final at = await HomeWidget.getWidgetData<String>('note_${g}_time') ?? '';
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() {
       _noteText = text;
       _noteAuthor = author;
@@ -1610,12 +1618,13 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Подтягивает холсты и сразу готовит картинки для виджета.
   Future<void> _loadCanvases() async {
+    final revision = _groupRevision;
     try {
       final list = await CanvasStorageService.instance.getCanvases(
         widget.userData.uid,
         groupId: _pair.pairId,
       );
-      if (!mounted) return;
+      if (!mounted || revision != _groupRevision) return;
       setState(() => _canvases = list);
       await _sync.canvas();
     } catch (e) {
@@ -1948,7 +1957,7 @@ class _WidgetScreenState extends State<WidgetScreen>
 
   /// Экран покупки — с карточки виджета, который закрыт замком.
   /// Пол партнёра для подписей его настроения; пусто — общая подпись.
-  String get _partnerGender => _ws.firstPartnerData?.gender ?? '';
+  String get _partnerGender => _currentPartnerData?.gender ?? '';
 
   void _openPlusScreen() => Navigator.of(
     context,
@@ -2436,6 +2445,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _buyDaysPhotos() async {
+    final revision = _groupRevision;
     final ud = widget.userData;
     if (_daysPhotosBusy || ud.ownsFeature(UserData.featureDaysWidgetPhotos)) {
       return;
@@ -2448,17 +2458,20 @@ class _WidgetScreenState extends State<WidgetScreen>
     }
     setState(() => _daysPhotosBusy = true);
     final ok = await ud.purchaseFeature(UserData.featureDaysWidgetPhotos);
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() => _daysPhotosBusy = false);
     if (ok) {
       await _setDaysPhotos(true); // сразу включаем после покупки
-      if (mounted) _showDaysPhotosSnack(LocaleService.current.daysPhotosDone);
+      if (mounted && revision == _groupRevision && _daysPhotosEnabled) {
+        _showDaysPhotosSnack(LocaleService.current.daysPhotosDone);
+      }
     } else {
       _showDaysPhotosSnack(LocaleService.current.purchaseFailedTryLater);
     }
   }
 
   Future<void> _setDaysPhotos(bool enabled) async {
+    final revision = _groupRevision;
     setState(() {
       _daysPhotosEnabled = enabled;
       _daysPhotosBusy = true;
@@ -2472,7 +2485,7 @@ class _WidgetScreenState extends State<WidgetScreen>
       myAvatarUrl: widget.userData.avatarUrl,
       partnerAvatarUrl: _pair.partnerAvatarUrl,
     );
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     setState(() {
       _daysPhotosEnabled = applied;
       _daysPhotosBusy = false;
@@ -2677,9 +2690,11 @@ class _WidgetScreenState extends State<WidgetScreen>
                   ),
                 ),
                 Switch.adaptive(
-                  value: _savePhotoAsMemory,
+                  value: _savePhotoAsMemory == true,
                   activeColor: _t.primary,
-                  onChanged: _toggleSavePhotoAsMemory,
+                  onChanged: _savePhotoAsMemory == null
+                      ? null
+                      : _toggleSavePhotoAsMemory,
                 ),
               ],
             ),
@@ -2693,11 +2708,11 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
         : LocaleService.current.partnerFallback;
-    final partnerSharedCount = _ws.firstPartnerData?.sharedPhotoCount ?? 0;
+    final partnerSharedCount = _currentPartnerData?.sharedPhotoCount ?? 0;
     // Сколько фото показываю партнёру я. Одиночное поле считается за фото,
     // даже когда карусель пуста: у пар, отправлявших фото сразу по обоим
     // направлениям, живо именно оно — и именно его человек не мог убрать.
-    final mySharedCount = _ws.myData?.sharedPhotoCount ?? 0;
+    final mySharedCount = _currentWidgetData?.sharedPhotoCount ?? 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2875,7 +2890,7 @@ class _WidgetScreenState extends State<WidgetScreen>
 
         // Счёт фото в виджете
         final int photoCount = isPartner
-            ? (_ws.firstPartnerData?.sharedPhotoCount ?? 0)
+            ? (_currentPartnerData?.sharedPhotoCount ?? 0)
             : (_photoDay.urls[widgetId]?.length ?? 0);
 
         final rotationType = _photoDay.rotationType[widgetId] ?? 'unlock';
@@ -3065,11 +3080,12 @@ class _WidgetScreenState extends State<WidgetScreen>
       LocaleService.current.intervalLabel(minutes);
 
   Future<void> _showPartnerWidgetRotationEditor(int widgetId) async {
+    final revision = _groupRevision;
     await _selectPhotoDayWidget(widgetId);
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
-    final hws = HomeWidgetService.instance;
-    final partnerCount = _ws.firstPartnerData?.sharedPhotoCount ?? 0;
+    final hws = _photoStore;
+    final partnerCount = _currentPartnerData?.sharedPhotoCount ?? 0;
     // Сырое значение бывает `none` (пока снимок был один) — в редакторе это
     // выглядело как «режим не выбран». Показываем тот, который и так работает.
     String rotationType = rotationTypeForEditor(
@@ -3079,7 +3095,7 @@ class _WidgetScreenState extends State<WidgetScreen>
       widgetId,
     );
 
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
     await showModalSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -3226,6 +3242,10 @@ class _WidgetScreenState extends State<WidgetScreen>
                     height: 50,
                     child: ElevatedButton(
                       onPressed: () async {
+                        if (!mounted || revision != _groupRevision) {
+                          Navigator.pop(ctx);
+                          return;
+                        }
                         await hws.setPhotoDayWidgetRotationType(
                           widgetId,
                           canRotate ? rotationType : 'none',
@@ -3234,11 +3254,13 @@ class _WidgetScreenState extends State<WidgetScreen>
                           widgetId,
                           rotationInterval,
                         );
-                        await hws.refreshPhotoOfDay(
-                          _pair.pairId,
-                          widgetId: widgetId,
-                        );
-                        if (mounted) {
+                        if (mounted && revision == _groupRevision) {
+                          await hws.refreshPhotoOfDay(
+                            _boundGroup,
+                            widgetId: widgetId,
+                          );
+                        }
+                        if (mounted && revision == _groupRevision) {
                           await _loadPhotoDayWidgets();
                         }
                         if (ctx.mounted) Navigator.pop(ctx);
@@ -3284,8 +3306,8 @@ class _WidgetScreenState extends State<WidgetScreen>
     final partnerEntry = partnerEntries.isNotEmpty
         ? partnerEntries.first
         : null;
-    final myName = _ws.myData?.displayName.isNotEmpty == true
-        ? _ws.myData!.displayName
+    final myName = _currentWidgetData?.displayName.isNotEmpty == true
+        ? _currentWidgetData!.displayName
         : s.me;
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
@@ -3442,7 +3464,7 @@ class _WidgetScreenState extends State<WidgetScreen>
         _buildMyTile(),
         const SizedBox(height: 12),
         _buildPartnerTile(),
-        if (_ws.myData != null && !_ws.myData!.isEmpty)
+        if (_currentWidgetData != null && !_currentWidgetData!.isEmpty)
           TextButton.icon(
             onPressed: _confirmClearAll,
             icon: const Icon(Icons.restart_alt_rounded),
@@ -3457,7 +3479,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildMyTile() {
-    final data = _ws.myData ?? WidgetData(uid: '');
+    final data = _currentWidgetData ?? WidgetData(uid: '');
 
     return CatalogGlassCard(
       cs: _cs,
@@ -3656,7 +3678,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   Widget _buildPartnerTile() {
-    final partner = _ws.firstPartnerData ?? WidgetData(uid: '');
+    final partner = _currentPartnerData ?? WidgetData(uid: '');
     final partnerName = _pair.partnerName.isNotEmpty
         ? _pair.partnerName
         : _s.partner;
@@ -4097,22 +4119,23 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _pickPhotoGridSlot(int index) async {
+    final revision = _groupRevision;
     final source = await showAppSheet<ImageSource>(
       context,
       builder: (_) => const PhotoSourceSheet(),
     );
-    if (source == null) return;
+    if (source == null || !mounted || revision != _groupRevision) return;
 
     final picker = ImagePicker();
     final picked = await safePick(
       () => picker.pickImage(source: source, imageQuality: 85),
     );
-    if (picked == null || !mounted) return;
+    if (picked == null || !mounted || revision != _groupRevision) return;
 
     // Клетка сетки квадратная, поэтому кадр без обрезки теряет края.
     final path =
         await cropPhoto(picked.path, accentColor: _t.primary) ?? picked.path;
-    if (!mounted) return;
+    if (!mounted || revision != _groupRevision) return;
 
     setState(() {
       final paths = List<String>.from(_photoGridPaths);
@@ -4125,12 +4148,20 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _syncPhotoGrid() async {
-    if (_isLoadingPhotoGrid) return;
+    final revision = _groupRevision;
+    final groupId = _boundGroup;
+    final uid = PocketBaseService().userId;
+    bool active() =>
+        mounted &&
+        revision == _groupRevision &&
+        _ws.groupId == groupId &&
+        uid == PocketBaseService().userId;
+    if (_isLoadingPhotoGrid || groupId.isEmpty || uid == null || !active()) {
+      return;
+    }
     setState(() => _isLoadingPhotoGrid = true);
     try {
       final fb = MediaService();
-      final uid = PocketBaseService().userId ?? '';
-      final groupId = _pair.pairId;
 
       // 1. Заливаем каждое выбранное фото на сервер
       final List<String> uploadedUrls = [];
@@ -4139,18 +4170,30 @@ class _WidgetScreenState extends State<WidgetScreen>
         if (path.isEmpty) continue;
         final ts = DateTime.now().millisecondsSinceEpoch;
         final dest = 'widget/$groupId/${uid}_grid_${i}_$ts.jpg';
-        final url = await fb.uploadFile(path, dest);
-        if (url != null) uploadedUrls.add(url);
+        final result = await fb.uploadFileWithReason(
+          path,
+          dest,
+          active: active,
+          privateStill: true,
+        );
+        if (!mounted || !active()) return;
+        final url = result.ref;
+        if (url == null) {
+          AppSnack.error(context, _s.failedUploadPhoto);
+          return;
+        }
+        uploadedUrls.add(url);
       }
 
-      // 2. Сохраняем МОИ настройки в Firestore (партнёр увидит эти фото)
+      // 2. Сохраняем всю подборку, которую увидит партнёр.
       await _ws.updatePhotoGrid(_photoGridCount, uploadedUrls);
+      if (!active()) return;
 
       // 3. Обновляем виджет рабочего стола (показывает фото ПАРТНЁРА,
       //    т.е. для нас самих здесь ничего не изменится, но инициализируем)
       await HomeWidgetService.instance.refreshPhotoGrid(groupId);
 
-      if (mounted) {
+      if (mounted && active()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(LocaleService.current.widgetAddedToHome),
@@ -4161,7 +4204,9 @@ class _WidgetScreenState extends State<WidgetScreen>
     } catch (e) {
       debugPrint('_syncPhotoGrid failed: $e');
     } finally {
-      if (mounted) setState(() => _isLoadingPhotoGrid = false);
+      if (mounted && revision == _groupRevision) {
+        setState(() => _isLoadingPhotoGrid = false);
+      }
     }
   }
 
@@ -4262,7 +4307,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _choosePhoto(PhotoSession session) async {
-    final current = _ws.myData?.photoUrl;
+    final current = _currentWidgetData?.photoUrl;
     final choice = await showAppSheet<Object>(
       context,
       builder: (_) => PhotoSourceSheet(

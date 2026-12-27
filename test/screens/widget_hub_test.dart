@@ -7,6 +7,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:home_widget/home_widget.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:love_app/dict_strings.dart';
 import 'package:love_app/models/mood_entry.dart';
 import 'package:love_app/models/pair_data.dart';
@@ -16,13 +18,16 @@ import 'package:love_app/models/widget_panels.dart';
 import 'package:love_app/screens/widget_screen.dart';
 import 'package:love_app/screens/widget_screen/controls.dart';
 import 'package:love_app/screens/widget_screen/installed_widgets.dart';
+import 'package:love_app/services/home_widget_service.dart';
 import 'package:love_app/services/locale_service.dart';
 import 'package:love_app/services/mascot_service.dart';
 import 'package:love_app/services/mood_service.dart';
+import 'package:love_app/services/pocketbase_service.dart';
 import 'package:love_app/services/timer_service.dart';
 import 'package:love_app/services/widget_service.dart';
 import 'package:love_app/theme/app_palettes.dart';
 import 'package:love_app/theme/profile_theme.dart';
+import 'package:pocketbase/pocketbase.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Pair extends PairData {
@@ -31,6 +36,55 @@ class _Pair extends PairData {
 
   @override
   String get partnerName => 'Александра-Екатерина';
+}
+
+class _MutablePair extends _Pair {
+  @override
+  String pairId = 'a';
+
+  void select(String id) {
+    pairId = id;
+    notifyListeners();
+  }
+}
+
+class _PhotoStore extends Fake implements HomeWidgetService {
+  final groups = <String>[];
+  final preferences = <Completer<bool>>[];
+  final snapshots = <Completer<List<int>>>[];
+  final write = Completer<void>();
+  String? writtenGroup;
+
+  @override
+  Future<bool> getPhotoDaySaveMemory(String groupId) {
+    groups.add(groupId);
+    preferences.add(Completer<bool>());
+    return preferences.last.future;
+  }
+
+  @override
+  Future<void> setPhotoDaySaveMemory(String groupId, bool save) {
+    writtenGroup = groupId;
+    return write.future;
+  }
+
+  @override
+  Future<bool> getPartnerTaskPhotos() async => false;
+
+  @override
+  Future<List<int>> getPhotoDayWidgetIds() async => [];
+
+  @override
+  Future<List<int>> getSelfPhotoWidgetIds() {
+    snapshots.add(Completer<List<int>>());
+    return snapshots.last.future;
+  }
+
+  @override
+  Future<List<int>> getPartnerPhotoWidgetIds() async => [];
+
+  @override
+  Future<String?> getPhotoDayWidgetGroupId(int widgetId) async => null;
 }
 
 class _FilledService extends WidgetService {
@@ -75,6 +129,8 @@ Future<void> _pump(
   bool paired = true,
   bool filled = false,
   bool deepLink = false,
+  PairData? pair,
+  HomeWidgetService? photoStore,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -83,6 +139,16 @@ Future<void> _pump(
   addTearDown(() => LocaleService.allLanguagesForTests = false);
   await LocaleService.instance.setLanguage(language);
   expect(LocaleService.instance.language, language);
+  if (pair != null) {
+    PocketBaseService().debugUse(
+      PocketBase(
+        'https://example.invalid',
+        httpClientFactory: () => MockClient(
+          (_) async => http.Response('{"items":[],"totalPages":1}', 200),
+        ),
+      ),
+    );
+  }
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     const MethodChannel('home_widget'),
     (call) async {
@@ -109,7 +175,8 @@ Future<void> _pump(
             ),
             child: WidgetScreen(
               userData: UserData(),
-              pairData: paired ? _Pair() : PairData(),
+              pairData: pair ?? (paired ? _Pair() : PairData()),
+              photoStore: photoStore,
               widgetService: filled ? _FilledService() : WidgetService(),
               moodService: MoodService(),
               timerService: TimerService(),
@@ -184,6 +251,81 @@ void main() {
     expect(find.byType(TextField), findsOneWidget);
   });
 
+  testWidgets('смена пары скрывает прежние фото и игнорирует позднюю запись', (
+    tester,
+  ) async {
+    final pair = _MutablePair();
+    final store = _PhotoStore();
+    await _pump(tester, pair: pair, photoStore: store);
+    final s = LocaleService.current;
+    await tester.tap(find.text('${s.widgetModeMine} ×\u00a02'));
+    store.snapshots.single.complete([1, 2]);
+    await tester.pumpAndSettle();
+    Switch setting() => tester.widget<Switch>(find.byType(Switch).first);
+    expect(find.text(s.widgetSlotTitle(1)), findsOneWidget);
+    expect(setting().value, isFalse);
+    expect(setting().onChanged, isNull);
+
+    // Уведомление в той же паре обновляет только список.
+    pair.select('a');
+    await tester.pump(const Duration(milliseconds: 510));
+    expect(store.groups, ['a']);
+    store.preferences.single.complete(false);
+    await tester.pumpAndSettle();
+    setting().onChanged!(true);
+    expect(store.writtenGroup, 'a');
+    pair.select('b');
+    await tester.pump();
+    expect(find.text(s.widgetSlotTitle(0)), findsNothing);
+    expect(find.text(s.saveToMemoryLane), findsNothing);
+    expect(store.groups, ['a', 'b']);
+
+    store.snapshots.last.complete([3]);
+    await tester.pumpAndSettle();
+    expect(setting().onChanged, isNull);
+    pair.select('a');
+    await tester.pump();
+    expect(find.text(s.widgetSlotTitle(0)), findsNothing);
+    store.snapshots.last.complete([4]);
+    store.preferences.last.complete(false);
+    await tester.pumpAndSettle();
+    expect(setting().onChanged, isNotNull);
+
+    store.write.complete();
+    store.preferences[1].complete(true);
+    store.snapshots[1].complete([1, 2]);
+    await tester.pumpAndSettle();
+    expect(store.groups, ['a', 'b', 'a']);
+    expect(setting().value, isFalse);
+    expect(find.text(s.widgetSlotTitle(1)), findsNothing);
+    expect(find.text(s.widgetSlotTitle(0)), findsOneWidget);
+  });
+
+  testWidgets('повторный вход в ту же пару до первого ответа настроек', (
+    tester,
+  ) async {
+    final pair = _MutablePair();
+    final store = _PhotoStore();
+    await _pump(tester, pair: pair, photoStore: store);
+    pair.select('b');
+    pair.select('a');
+    await tester.pump();
+    expect(store.groups, ['a', 'b', 'a']);
+    store.preferences.last.complete(false);
+    store.snapshots.last.complete([3]);
+    await tester.tap(
+      find.text('${LocaleService.current.widgetModeMine} ×\u00a02'),
+    );
+    await tester.pumpAndSettle();
+    for (final i in [1, 0]) {
+      store.preferences[i].complete(true);
+      store.snapshots[i].complete([1, 2]);
+    }
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+    expect(find.text(LocaleService.current.widgetSlotTitle(1)), findsNothing);
+  });
+
   testWidgets('пусто, каталог, возврат после установки и удаления', (
     tester,
   ) async {
@@ -200,8 +342,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(LocaleService.current.pairWidgetTitle), findsOneWidget);
     items = [];
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
     await tester.pumpAndSettle();
     expect(find.text(trKey('widgetEmpty')), findsOneWidget);
   });

@@ -92,8 +92,9 @@ class PhotoDayWidgets {
     required int? selectedPersonal,
     required int? selectedPartner,
     required String? partnerSharedPreviewPath,
+    HomeWidgetService? service,
   }) async {
-    final hws = HomeWidgetService.instance;
+    final hws = service ?? HomeWidgetService.instance;
     final allIds = await hws.getPhotoDayWidgetIds();
     final rawPersonalIds = await hws.getSelfPhotoWidgetIds();
     final rawPartnerIds = await hws.getPartnerPhotoWidgetIds();
