@@ -410,6 +410,36 @@ class _MissYouButtonState extends State<MissYouButton>
     final onFill = AppThemes.onColor(fill, mode: t.brightness);
     final displayMy = _mine.display;
     final radius = BorderRadius.circular(widget.height / 2);
+    Widget count(int value) => Text(
+      '$value',
+      style: _countStyle(onFill),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+    Widget counts(BuildContext context, BoxConstraints box) {
+      final separator = onFill.withValues(alpha: 0.55);
+      final width = TextPainter.computeWidth(
+        text: TextSpan(
+          text: '$displayMy / $_partnerCount',
+          style: DefaultTextStyle.of(context).style.merge(_countStyle(onFill)),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      );
+      final stacked = width > box.maxWidth;
+      return Flex(
+        direction: stacked ? Axis.vertical : Axis.horizontal,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          count(displayMy),
+          if (stacked)
+            Divider(height: 1, color: separator)
+          else
+            Text(' / ', style: _countStyle(separator)),
+          count(_partnerCount),
+        ],
+      );
+    }
 
     return Opacity(
       opacity: widget.enabled ? 1.0 : 0.4,
@@ -417,29 +447,24 @@ class _MissYouButtonState extends State<MissYouButton>
         mainAxisSize: MainAxisSize.min,
         children: [
           // ── Счёт пары: показывает состояние, тап открывает экран ────────────
-          Semantics(
-            button: true,
-            label: ruEn('Счёт «скучаю»: открыть', 'Miss-you count: open'),
-            value: '$displayMy / $_partnerCount',
-            excludeSemantics: true,
-            onTap: _openScreen,
-            child: GestureDetector(
+          Flexible(
+            child: Semantics(
+              button: true,
+              label: ruEn('Счёт «скучаю»: открыть', 'Miss-you count: open'),
+              value: '$displayMy / $_partnerCount',
+              excludeSemantics: true,
               onTap: _openScreen,
-              child: Container(
-                height: widget.height,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(color: fill, borderRadius: radius),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text('$displayMy', style: _countStyle(onFill)),
-                    Text(
-                      ' / ',
-                      style: _countStyle(onFill.withValues(alpha: 0.55)),
-                    ),
-                    Text('$_partnerCount', style: _countStyle(onFill)),
-                  ],
+              child: GestureDetector(
+                onTap: _openScreen,
+                child: Container(
+                  constraints: BoxConstraints(minHeight: widget.height),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(color: fill, borderRadius: radius),
+                  child: Align(
+                    widthFactor: 1,
+                    heightFactor: 1,
+                    child: LayoutBuilder(builder: counts),
+                  ),
                 ),
               ),
             ),

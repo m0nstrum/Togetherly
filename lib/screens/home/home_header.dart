@@ -76,44 +76,96 @@ class HomeHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final size = MediaQuery.textScalerOf(context).scale(13);
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
-      child: SizedBox(
-        height: (MediaQuery.textScalerOf(context).scale(13) + 30).clamp(
-          kHeaderRowHeight,
-          double.infinity,
-        ),
-        child: Row(
+      child: LayoutBuilder(
+        builder: (context, box) => Row(
           children: [
-            _avatars(context),
-            const SizedBox(width: 8),
-            // Expanded, а не Flexible: строка обязана доходить до правого
-            // края. При Flexible пилюля жалась к содержимому, и справа
-            // оставалась дыра шириной с ладонь.
-            Expanded(child: _statusPill(context)),
+            Expanded(child: LayoutBuilder(builder: _identity)),
             if (isPaired) ...[
               const SizedBox(width: 6),
-              MissYouButton(
-                key: missKey,
-                theme: theme,
-                groupId: pairId,
-                senderName: myDisplayName,
-                enabled: isPaired,
-                myAvatarUrl: myAvatarUrl,
-                partnerUid: partners.isEmpty ? '' : partners.first.uid,
-                partnerName: partners.isEmpty ? '' : partners.first.name,
-                partnerAvatarUrl: partners.isEmpty
-                    ? null
-                    : partners.first.avatar,
-                height: (MediaQuery.textScalerOf(context).scale(13) + 16).clamp(
-                  kHeaderControlHeight,
-                  double.infinity,
+              // Два длинных счёта могут занять всю шапку. Оставляем
+              // аватарам и статусу как минимум половину доступного ряда.
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: (box.maxWidth - 6) / 2),
+                child: MissYouButton(
+                  key: missKey,
+                  theme: theme,
+                  groupId: pairId,
+                  senderName: myDisplayName,
+                  enabled: isPaired,
+                  myAvatarUrl: myAvatarUrl,
+                  partnerUid: partners.isEmpty ? '' : partners.first.uid,
+                  partnerName: partners.isEmpty ? '' : partners.first.name,
+                  partnerAvatarUrl: partners.isEmpty
+                      ? null
+                      : partners.first.avatar,
+                  height: (size + 16).clamp(
+                    kHeaderControlHeight,
+                    double.infinity,
+                  ),
+                  onSent: onMissYou,
                 ),
-                onSent: onMissYou,
               ),
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  static const _statusStyle = TextStyle(
+    fontFamily: 'Onest',
+    fontSize: 13,
+    fontWeight: FontWeight.w600,
+  );
+  double get _avatarWidth =>
+      kHeaderControlHeight +
+      (isPaired ? partners.take(4).length * _avatarStep : 0);
+
+  Widget _identity(BuildContext context, BoxConstraints box) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final textWidth = TextPainter.computeWidth(
+      text: TextSpan(
+        text: statusBadgeText,
+        style: DefaultTextStyle.of(context).style.merge(_statusStyle),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: scaler,
+    );
+    // Учитываем реальную ширину оставшегося места после счётчика.
+    const gap = 8.0;
+    const chrome = 2 * 11 + 16; // внутренние поля и стрелка
+    const decoration = 16 + 6; // значок и отступ
+    final available = box.maxWidth - _avatarWidth - gap - chrome;
+    if (available < 0 || (scaler.scale(13) > 13 && textWidth > available)) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _avatars(context),
+          const SizedBox(height: 4),
+          _statusPill(
+            context,
+            showIcon: textWidth + chrome + decoration <= box.maxWidth,
+          ),
+        ],
+      );
+    }
+    return SizedBox(
+      height: (scaler.scale(13) + 30).clamp(kHeaderRowHeight, double.infinity),
+      child: Row(
+        children: [
+          _avatars(context),
+          const SizedBox(width: gap),
+          Expanded(
+            child: _statusPill(
+              context,
+              showIcon: textWidth + decoration <= available,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -133,7 +185,7 @@ class HomeHeader extends StatelessWidget {
     }
     final shown = partners.take(4).toList();
     return SizedBox(
-      width: kHeaderControlHeight + shown.length * _avatarStep,
+      width: _avatarWidth,
       height: kHeaderControlHeight,
       child: Stack(
         // Рамки аватарок выступают за кружки — не обрезаем их по шапке.
@@ -314,7 +366,7 @@ class HomeHeader extends StatelessWidget {
 
   // ── Тип связи ──────────────────────────────────────────────────────────────
 
-  Widget _statusPill(BuildContext context) {
+  Widget _statusPill(BuildContext context, {required bool showIcon}) {
     final active = isPaired;
     // Подложка — поверхность карточки, а не `primaryLight`. У светлых ручных
     // палитр тот почти совпадает с фоном страницы (у вишнёвой `#FBEAEF` на
@@ -350,23 +402,20 @@ class HomeHeader extends StatelessWidget {
           // липла к слову, и справа оставалась пустая половина пилюли.
           child: Row(
             children: [
-              Icon(
-                statusBadgeEmoji.isNotEmpty
-                    ? relIconForEmoji(statusBadgeEmoji)
-                    : Icons.favorite_border_rounded,
-                color: fg,
-                size: 16,
-              ),
-              const SizedBox(width: 6),
+              if (showIcon) ...[
+                Icon(
+                  statusBadgeEmoji.isNotEmpty
+                      ? relIconForEmoji(statusBadgeEmoji)
+                      : Icons.favorite_border_rounded,
+                  color: fg,
+                  size: 16,
+                ),
+                const SizedBox(width: 6),
+              ],
               Expanded(
                 child: Text(
                   statusBadgeText,
-                  style: TextStyle(
-                    fontFamily: 'Onest',
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
-                  ),
+                  style: _statusStyle.copyWith(color: fg),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
