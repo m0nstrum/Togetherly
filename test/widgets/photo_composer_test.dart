@@ -196,6 +196,8 @@ void main() {
     Future<RecordedClip> Function(String)? openClip,
     Future<String?> Function(String)? flip,
     Future<PhotoDelivery?> Function(PhotoDraft)? submit,
+    Listenable? changes,
+    bool Function()? isActive,
     Widget? source,
   }) async {
     final view = MobilePreview(t, size: size, scale: scale);
@@ -206,8 +208,8 @@ void main() {
           partner: longName ? 'Александра-Екатерина фон Гогенцоллерн' : 'Саша',
           video: video,
           widgetOnly: widgetOnly,
-          changes: active,
-          active: () => active.value,
+          changes: changes ?? active,
+          active: isActive ?? () => active.value,
           prepare: prepare ?? (_) async => preview,
           openClip: openClip ?? (_) async => _TestClip(File(original)),
           flip: flip ?? (_) async => flipped,
@@ -400,6 +402,178 @@ void main() {
     expect(drafts.single.destinations.toMemories, isFalse);
     expect(drafts.single.destinations.toPartnerWidget, isFalse);
     expect(drafts.single.preview, preview);
+  });
+
+  testWidgets(
+    'retrying a video memory keeps edits and never republishes the widget',
+    (t) async {
+      final originals = <String>[];
+      final animations = <LivePhoto?>[];
+      final published = <String>[];
+      await open(
+        t,
+        video: true,
+        submit: (draft) => deliverPhoto(
+          destinations: draft.destinations,
+          active: () => active.value,
+          upload: () async =>
+              const UploadOutcome.ok('pb://media/item/movie.mp4'),
+          addMemory: (ref) async {
+            originals.add(ref);
+            return originals.length == 3;
+          },
+          widgetUpload: () async {
+            animations.add(draft.preview);
+            return const UploadOutcome.ok('pb://media/item/crop.gif');
+          },
+          publish: (ref) async {
+            published.add(ref);
+            return true;
+          },
+        ),
+      );
+      await tap(t, find.text(LocaleService.current.addCaption));
+      await t.enterText(find.byType(TextField).first, 'Парус');
+      await tap(t, send);
+      expect(drafts.single.retry, isFalse);
+      expect(find.text(trKey('quickProcessed')), findsOneWidget);
+      expect(find.text(trKey('quickUnsent')), findsOneWidget);
+      await t.enterText(find.byType(TextField).last, '  После заката  ');
+      await tap(t, send);
+      expect(find.text(trKey('quickRetryRemaining')), findsOneWidget);
+      await tap(t, send);
+      expect(originals, List.filled(3, 'pb://media/item/movie.mp4'));
+      expect(animations, [preview]);
+      expect(published, ['pb://media/item/crop.gif']);
+      expect(drafts, hasLength(3));
+      for (final draft in drafts.skip(1)) {
+        expect(draft.retry, isTrue);
+        expect(draft.path, clip);
+        expect(draft.title, 'Парус');
+        expect(draft.caption, 'После заката');
+        expect(draft.destinations.widgets, isFalse);
+        expect(draft.destinations.toMemories, isTrue);
+        expect(draft.selected.toPairWidget, isTrue);
+        expect(draft.selected.toPartnerWidget, isFalse);
+        expect(draft.preview, isNull);
+      }
+      final result = results.single as PhotoDelivery;
+      expect(result.memory, DeliveryState.added);
+      expect(result.widgets, DeliveryState.added);
+    },
+  );
+
+  testWidgets(
+    'retrying the crop keeps one offline video and the queued status',
+    (t) async {
+      var uploads = 0;
+      final saved = <String>[];
+      final published = <String>[];
+      await open(
+        t,
+        video: true,
+        submit: (draft) => deliverPhoto(
+          destinations: draft.destinations,
+          active: () => active.value,
+          upload: () async {
+            uploads++;
+            return const UploadOutcome.ok('localfile:///movie.mp4');
+          },
+          addMemory: (ref) async {
+            saved.add(ref);
+            return true;
+          },
+          widgetUpload: () async => drafts.length == 1
+              ? const UploadOutcome.failed(UploadFailure.network)
+              : const UploadOutcome.ok('pb://media/item/crop.gif'),
+          publish: (ref) async {
+            published.add(ref);
+            return true;
+          },
+        ),
+      );
+      await tap(t, find.text(LocaleService.current.addCaption));
+      await t.enterText(find.byType(TextField).first, 'Парус');
+      await t.enterText(find.byType(TextField).last, 'До заката');
+      await tap(t, send);
+      expect(drafts.single.title, 'Парус');
+      expect(find.text(trKey('quickQueued')), findsOneWidget);
+      expect(find.text(trKey('quickUnsent')), findsOneWidget);
+      expect(published, isEmpty);
+      await tap(t, send);
+      expect(uploads, 1);
+      expect(saved, ['localfile:///movie.mp4']);
+      expect(published, ['pb://media/item/crop.gif']);
+      final retry = drafts.last;
+      expect(retry.retry, isTrue);
+      expect(retry.title, isNull);
+      expect(retry.caption, isNull);
+      expect(retry.preview, preview);
+      expect(retry.destinations.toMemories, isFalse);
+      expect(retry.destinations.toPairWidget, isTrue);
+      expect(retry.destinations.toPartnerWidget, isFalse);
+      expect(retry.selected.toMemories, isTrue);
+      final result = results.single as PhotoDelivery;
+      expect(result.memory, DeliveryState.offline);
+      expect(result.widgets, DeliveryState.added);
+    },
+  );
+
+  testWidgets('changing pairs and back cancels an in-flight crop retry', (
+    t,
+  ) async {
+    const initial = (owner: 'me', group: 'pair', partners: 'partner');
+    final audience = ValueNotifier<PhotoAudience>(initial);
+    addTearDown(audience.dispose);
+    final crop = Completer<UploadOutcome>();
+    var uploads = 0;
+    final published = <String>[];
+    await PhotoSession.listen(
+      changes: audience,
+      mounted: () => true,
+      read: () => audience.value,
+      action: (session) async {
+        await open(
+          t,
+          video: true,
+          changes: audience,
+          isActive: session.active,
+          submit: (draft) => deliverPhoto(
+            destinations: draft.destinations,
+            active: session.active,
+            upload: () async =>
+                const UploadOutcome.ok('localfile:///movie.mp4'),
+            addMemory: (_) async => true,
+            widgetUpload: () async {
+              if (++uploads == 1) {
+                return const UploadOutcome.failed(UploadFailure.network);
+              }
+              return crop.future;
+            },
+            publish: (ref) async {
+              published.add(ref);
+              return true;
+            },
+          ),
+        );
+        await tap(t, send);
+        expect(find.text(trKey('quickRetryRemaining')), findsOneWidget);
+        await t.tap(send);
+        await t.pump();
+        expect(uploads, 2);
+        audience.value = (owner: 'me', group: 'new', partners: 'other');
+        audience.value = initial;
+        crop.complete(const UploadOutcome.ok('pb://media/item/crop.gif'));
+        await t.pumpAndSettle();
+        expect(session.active(), isFalse);
+        expect(published, isEmpty);
+        expect(find.byType(ClipPreview), findsNothing);
+        expect(find.text(trKey('quickPairChanged')), findsOneWidget);
+        expect(send, findsNothing);
+        await tap(t, find.text(LocaleService.current.close));
+        expect(results.single, isNull);
+      },
+    );
   });
 
   for (final portrait in [false, true]) {
