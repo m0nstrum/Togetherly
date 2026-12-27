@@ -121,9 +121,14 @@ private func loadLove() -> (me: LoveSide, partner: LoveSide) {
     // половиной другой. Пока приложение не разложило ключи (сборка только что
     // обновилась), читаем старые общие — иначе виджет опустеет.
     let group = s.latestGroup("love_latest_group")
-    let byPair = group != "solo" && s.string("love_\(group)_ready") == "1"
+    let ready = s.string("love_\(group)_ready")
+    let byPair = group != "solo" && ready == "1"
+    let owner = s.string("love_widget_group_id")
+    let shared = ready.isEmpty && !owner.isEmpty && owner != "solo" &&
+        (owner == group || s.string("love_latest_group").isEmpty)
     func key(_ name: String) -> String {
-        byPair ? "love_\(group)_\(name)" : name
+        if byPair { return "love_\(group)_\(name)" }
+        return shared ? name : "love.pending.\(name)"
     }
     let me = LoveSide(
         moodEmoji: s.uiImage(key("my_mood_emoji_path"), maxSide: LoveWidgetImage.emoji),

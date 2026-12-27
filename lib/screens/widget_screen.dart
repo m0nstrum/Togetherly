@@ -15,11 +15,11 @@ import 'package:flutter/material.dart';
 import '../theme/fonts.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:image_picker/image_picker.dart';
-import '../services/pb_media_service.dart';
-import '../services/widget_anim_service.dart';
+import '../services/live_photo.dart';
+import '../widgets/photo_composer.dart';
 import '../services/plus_service.dart';
 import '../services/ui_prefs.dart';
-import '../dict_strings.dart' show ruEn, trKey, zhForEnglishIfZh;
+import '../dict_strings.dart' show ruEn, trKey;
 import '../models/widget_panels.dart';
 import '../widgets/miss_widget_card.dart';
 import '../widgets/together_track_card.dart';
@@ -68,7 +68,6 @@ import '../widgets/app_sheet.dart';
 import '../widgets/widget_content_view.dart';
 import 'widget_screen/text_editor_sheet.dart';
 import 'widget_screen/photo_source_sheet.dart';
-import 'widget_screen/photo_destination_sheet.dart';
 import 'widget_screen/music_editor_sheet.dart';
 import '../models/ios_widget_gaps.dart';
 import '../theme/motion.dart';
@@ -3626,7 +3625,16 @@ class _WidgetScreenState extends State<WidgetScreen>
                   )
                 : null,
             onTap: () => _pickPhoto(),
-            onClear: data.hasPhoto ? () => _ws.clearPhoto() : null,
+            onClear: !data.hasPhoto
+                ? null
+                : LivePhoto.isReference(data.photoUrl)
+                ? () => PhotoSession.run(
+                    pair: _pair,
+                    mounted: () => mounted,
+                    action: (session) =>
+                        _removeLivePhoto(session, data.photoUrl),
+                  )
+                : () => _ws.clearPhoto(),
           ),
           SlotRow(
             cs: _cs,
@@ -4089,10 +4097,9 @@ class _WidgetScreenState extends State<WidgetScreen>
   }
 
   Future<void> _pickPhotoGridSlot(int index) async {
-    final source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoSourceSheet(theme: _t),
+    final source = await showAppSheet<ImageSource>(
+      context,
+      builder: (_) => const PhotoSourceSheet(),
     );
     if (source == null) return;
 
@@ -4222,223 +4229,103 @@ class _WidgetScreenState extends State<WidgetScreen>
     );
   }
 
-  /// Живое фото: короткое видео из галереи вместо снимка.
-  ///
-  /// Кадры из него делает сервер — телефон партнёра не должен разбирать видео
-  /// (`MediaMetadataRetriever` тратит 100–200 мс на кадр, и на слабом аппарате
-  /// пульс рвётся). Здесь только: взять файл, залить, дождаться раскадровки,
-  /// сохранить её для нативной стороны.
-  void _liveSnack(String text) {
-    if (!mounted) return;
-    // Сообщения живого фото написаны парой «русский / английский»; китайский
-    // берёт перевод английской половины.
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(zhForEnglishIfZh(text))));
-  }
-
-  Future<void> _pickLiveVideo() async {
-    final ru = LocaleService.instance.isRussian;
-    final picker = ImagePicker();
-    // Берём `pickMedia`, а не `pickVideo`: гифка в галерее лежит среди
-    // фотографий, и выбор видео её просто не показывает — в сборке preview.167
-    // живое фото из гифки поставить было нельзя вовсе. Здесь же нельзя задать
-    // `maxDuration`, поэтому длину ограничивает сервер (он берёт первые
-    // полторы секунды), а вес — проверка ниже.
-    final picked = await safePick(() => picker.pickMedia());
-    if (picked == null || !mounted) return;
-
-    if (!WidgetAnimService.isSupportedSource(picked.path)) {
-      _liveSnack(
-        ru
-            ? 'Для живого фото нужно видео или гифка'
-            : 'A live photo needs a video or a GIF',
-      );
-      return;
-    }
-
-    final file = File(picked.path);
-    final size = await file.length();
-    if (size > WidgetAnimService.maxSourceBytes) {
-      if (!mounted) return;
-      final video = WidgetAnimService.isVideoSource(picked.path);
-      _liveSnack(
-        ru
-            ? (video
-                  ? 'Видео слишком большое — выберите короче'
-                  : 'Гифка слишком большая — выберите полегче')
-            : (video
-                  ? 'This video is too large — pick a shorter one'
-                  : 'This GIF is too large — pick a lighter one'),
-      );
-      return;
-    }
-
-    _showPhotoLoader();
-    try {
-      // Прежняя раскадровка больше не нужна, а её файл занимает место.
-      await WidgetAnimService.instance.clear();
-      final uid = PocketBaseService().userId ?? '';
-      final ref = await PbMediaService().uploadFile(
-        picked.path,
-        uid: uid,
-        groupId: _pair.pairId,
-        kind: 'widget_anim',
-      );
-      // Ссылка приходит как pb://media/<id>/<file> — нам нужен только id записи.
-      final mediaId = (ref ?? '').split('/').length > 3
-          ? ref!.split('/')[3]
-          : '';
-      if (mediaId.isEmpty) throw Exception('upload failed');
-
-      final ready = await WidgetAnimService.instance.fetch(mediaId);
-      if (ready == null) throw Exception('prepare failed');
-
-      await HomeWidget.saveWidgetData<String>(
-        WidgetAnimService.keyPath,
-        ready.path,
-      );
-      await HomeWidget.saveWidgetData<String>(
-        WidgetAnimService.keyManifest,
-        ready.manifest,
-      );
-      await HomeWidget.updateWidget(name: 'LoveWidgetProvider');
-      if (mounted) {
-        Navigator.of(context).pop();
-        _liveSnack(ru ? 'Живое фото в виджете' : 'Live photo is in the widget');
-      }
-    } catch (e) {
-      debugPrint('_pickLiveVideo failed: $e');
-      if (mounted) {
-        Navigator.of(context).pop();
-        _liveSnack(
-          ru
-              ? 'Не получилось — попробуйте ещё раз'
-              : 'Failed — please try again',
-        );
-      }
-    }
-  }
-
   Future<void> _pickPhoto() => PhotoSession.run(
     pair: _pair,
     mounted: () => mounted,
     action: _choosePhoto,
   );
 
-  Future<void> _choosePhoto(PhotoSession session) async {
-    final liveActive = await WidgetAnimService.instance.isActive();
-    if (!mounted || !session.active()) return;
-    final choice = await showModalBottomSheet<Object>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoSourceSheet(theme: _t, liveActive: liveActive),
+  Future<void> _removeLivePhoto(PhotoSession session, String? original) async {
+    if (!LivePhoto.isReference(original)) return;
+    final confirmed = await AppDialog.confirm(
+      context,
+      title: trKey('liveRemove'),
+      message: trKey('liveRemoveHint'),
+      confirmLabel: trKey('liveRemove'),
+      destructive: true,
     );
-    if (choice == null || !mounted || !session.active()) return;
-    if (choice == kPickLiveVideo) {
-      await _pickLiveVideo();
-      return;
+    bool samePhoto() =>
+        session.active() &&
+        _ws.groupId == session.audience.group &&
+        _ws.myData?.photoUrl == original;
+    if (!mounted || !confirmed || !samePhoto()) return;
+    final removed = await withPhotoProgress(
+      context,
+      () => _ws.clearPhoto(stillCurrent: session.active, expected: original),
+    );
+    if (!mounted || !session.active()) return;
+    if (removed) {
+      AppSnack.success(context, trKey('liveRemoved'));
+    } else {
+      AppSnack.error(context, trKey('quickWidgetFailed'));
     }
-    if (choice == kDropLiveVideo) {
-      await WidgetAnimService.instance.clear();
-      if (!mounted || !session.active()) return;
-      _liveSnack(ruEn('Живое фото убрано', 'Live photo removed'));
-      return;
-    }
-    final source = choice as ImageSource;
+  }
 
-    final picker = ImagePicker();
-    final file = await safePick(
-      () => picker.pickImage(
-        source: source,
-        imageQuality: 85,
-        maxWidth: 1920,
-        maxHeight: 1920,
+  Future<void> _choosePhoto(PhotoSession session) async {
+    final current = _ws.myData?.photoUrl;
+    final choice = await showAppSheet<Object>(
+      context,
+      builder: (_) => PhotoSourceSheet(
+        allowLive: session.audience.group.isNotEmpty,
+        liveActive: LivePhoto.isReference(current),
       ),
     );
-    if (file == null || !mounted || !session.active()) return;
-
-    // Кадр на рабочем столе обрезается по ячейке, и решать, что останется в
-    // кадре, должен человек, а не BoxFit.cover. Отказ от кроппера означает
-    // «оставить как есть», а не отмену постановки фото.
-    final photoPath =
-        await cropPhoto(file.path, accentColor: _t.primary) ?? file.path;
-    if (!mounted || !session.active()) return;
-
-    // Соло-режим: партнёра/воспоминаний нет — старое поведение (только мой виджет).
-    if (_pair.pairId.isEmpty) {
-      final ok = await withPhotoProgress(
-        context,
-        () => _ws.updatePhoto(photoPath),
+    if (choice == null || !mounted || !session.active()) return;
+    if (choice == kDropLiveVideo) {
+      await _removeLivePhoto(session, current);
+      return;
+    }
+    final video = choice == kPickLiveVideo;
+    Future<String?> pickAgain() async {
+      if (!mounted || !session.active()) return null;
+      final picker = ImagePicker();
+      final file = await safePick(
+        () => video
+            ? picker.pickMedia()
+            : picker.pickImage(
+                source: choice as ImageSource,
+                imageQuality: 85,
+                maxWidth: 1920,
+                maxHeight: 1920,
+              ),
+        onError: (_) {
+          if (mounted && session.active()) {
+            AppSnack.error(
+              context,
+              choice == ImageSource.camera
+                  ? LocaleService.current.cameraPermissionDenied
+                  : trKey('quickBadPhoto'),
+            );
+          }
+        },
       );
+      if (file == null || !mounted || !session.active()) return null;
+      return video
+          ? file.path
+          : await cropPhoto(file.path, accentColor: _t.primary) ?? file.path;
+    }
+
+    final path = await pickAgain();
+    if (path == null || !mounted || !session.active()) return;
+    if (session.audience.group.isEmpty) {
+      final ok = await withPhotoProgress(context, () => _ws.updatePhoto(path));
       if (mounted && session.active() && !ok) {
         AppSnack.error(context, LocaleService.current.failedUploadPhoto);
       }
       return;
     }
-
-    // Куда отправить фото — три независимых тумблера (запоминаются).
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted || !session.active()) return;
-    final dest = await showModalSheet<PhotoDestinations>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => PhotoDestinationSheet(
-        theme: _t,
-        partnerName: _pair.partnerName,
-        initialToPairWidget:
-            prefs.getBool('widget_sendPhotoToPairWidget') ?? true,
-        initialToPartnerWidget:
-            prefs.getBool('widget_sendPhotoToPartnerWidget') ?? true,
-        initialToMemories: _ws.autoSendPhotoToMemory,
-      ),
-    );
-    if (dest == null || !mounted || !session.active()) return;
-    if (!dest.toPairWidget && !dest.toPartnerWidget && !dest.toMemories) return;
-
-    await session.remember(_ws, prefs, dest);
-    if (!mounted || !session.active()) return;
-    final result = await withPhotoProgress(
+    await composePhoto(
       context,
-      () => session.send(
-        widgets: _ws,
-        destinations: dest,
-        path: photoPath,
-        caption: LocaleService.current.widgetPhotoCaption,
-      ),
-    );
-    if (!mounted || !session.active() || result == null) return;
-    showPhotoResult(context, result);
-    if (dest.toPartnerWidget && result.widgets == DeliveryState.added) {
-      await _loadPhotoDayWidgets();
-    }
-  }
-
-  void _showPhotoLoader() {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: Center(
-          child: Container(
-            padding: const EdgeInsets.all(32),
-            decoration: BoxDecoration(
-              color: _t.cardSurface,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                M3Loading(color: _t.primaryLight),
-                const SizedBox(height: 16),
-                Text(_s.uploadingPhoto, style: AppFonts.onest(size: 14)),
-              ],
-            ),
-          ),
-        ),
-      ),
+      session: session,
+      changes: _pair.manager,
+      partnerName: _pair.partnerDisplayName,
+      widgets: _ws,
+      path: path,
+      video: video,
+      widgetOnly: video,
+      replace: pickAgain,
+      fromGallery: choice != ImageSource.camera,
+      onPartnerSent: _loadPhotoDayWidgets,
     );
   }
 

@@ -886,28 +886,30 @@ void main() {
       expect(wire, isEmpty);
     });
 
-    test('файл пары без ключа не уходит', () async {
-      final pb = PocketBase(
-        'http://pb',
-        httpClientFactory: () => client(withCodec: RecordCodec(c, _Keys())),
-      );
-      await expectLater(
-        pb
-            .collection('media')
-            .create(
-              body: {'group_id': _gid, 'kind': 'photo'},
-              files: [
-                http.MultipartFile.fromBytes(
-                  'file',
-                  utf8.encode('фото'),
-                  filename: 'a.jpg',
-                ),
-              ],
-            ),
-        throwsA(isA<ClientException>()),
-      );
-      expect(wire, isEmpty);
-    });
+    for (final kind in ['photo', 'widget', 'widget_anim']) {
+      test('файл пары $kind без ключа не уходит', () async {
+        final pb = PocketBase(
+          'http://pb',
+          httpClientFactory: () => client(withCodec: RecordCodec(c, _Keys())),
+        );
+        await expectLater(
+          pb
+              .collection('media')
+              .create(
+                body: {'group_id': _gid, 'kind': kind},
+                files: [
+                  http.MultipartFile.fromBytes(
+                    'file',
+                    utf8.encode('фото'),
+                    filename: 'a.jpg',
+                  ),
+                ],
+              ),
+          throwsA(isA<ClientException>()),
+        );
+        expect(wire, isEmpty);
+      });
+    }
   });
 
   group('шифровать всё', () {

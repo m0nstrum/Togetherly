@@ -7,6 +7,7 @@ import '../models/photo_delivery.dart';
 import '../models/upload_failure.dart';
 import 'home_widget_service.dart';
 import 'media_service.dart';
+import 'live_photo.dart';
 import 'memory_repository.dart';
 import 'pb_auth_service.dart';
 import 'pocketbase_service.dart';
@@ -71,6 +72,7 @@ class PhotoSession {
     SharedPreferences prefs,
     PhotoDestinations destinations, {
     bool video = false,
+    bool preservePartner = false,
   }) async {
     if (!active()) return;
     try {
@@ -80,7 +82,7 @@ class PhotoSession {
           'widget_sendPhotoToPairWidget',
           destinations.toPairWidget,
         ),
-        if (!video)
+        if (!video && !preservePartner)
           prefs.setBool(
             'widget_sendPhotoToPartnerWidget',
             destinations.toPartnerWidget,
@@ -98,11 +100,12 @@ class PhotoSession {
     String? title,
     String? caption,
     Future<PhotoLocation?> Function()? location,
-    Future<UploadOutcome> Function()? livePhoto,
+    LivePhoto? livePhoto,
+    List<String>? expectedCarousel,
+    bool video = false,
   }) async {
     final uid = audience.owner;
     final group = audience.group;
-    final video = livePhoto != null;
     if (!active() || group.isEmpty || !destinations.any) return null;
     final place = destinations.toMemories && !video ? location?.call() : null;
     final bucket = destinations.toMemories ? 'memories' : 'widget';
@@ -144,8 +147,16 @@ class PhotoSession {
         toPair: destinations.toPairWidget,
         toPartner: destinations.toPartnerWidget,
         stillCurrent: active,
+        expectedCarousel: expectedCarousel,
       ),
-      widgetUpload: livePhoto,
+      widgetUpload: video
+          ? () async {
+              if (livePhoto == null || destinations.toPartnerWidget) {
+                return const UploadOutcome.failed(UploadFailure.other);
+              }
+              return livePhoto.upload(uid: uid, groupId: group, active: active);
+            }
+          : null,
     );
     if (result?.widgets == DeliveryState.added &&
         destinations.toPartnerWidget &&

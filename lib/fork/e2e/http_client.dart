@@ -431,10 +431,8 @@ class E2EHttpClient extends http.BaseClient {
     final key = enc == null || c == null
         ? null
         : codec.keys.currentKey(enc.group);
-    final sealFiles =
-        (col == 'media' &&
-            !plainMediaKinds.contains('${fields['kind'] ?? ''}')) ||
-        col == 'watch_videos';
+    // Включая кадры виджета. Обработка исходных роликов теперь локальная.
+    final sealFiles = col == 'media' || col == 'watch_videos';
     // Файл пары без ключа открытым не уходит.
     if (sealFiles && files.isNotEmpty && key == null) {
       throw E2ENoKeyError('media');
@@ -458,9 +456,8 @@ class E2EHttpClient extends http.BaseClient {
             filename: neutralFileName(f.field, f.filename),
           ),
       ];
-    } else if (col == 'media') {
-      // Файл не шифруется — и id менять незачем.
-      return request;
+    } else if (sealFiles && files.isNotEmpty) {
+      throw E2ENoKeyError('media');
     }
     final http.BaseRequest copy;
     if (request is pb.MultipartRequest) {

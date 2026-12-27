@@ -20,6 +20,7 @@ import 'pocketbase_service.dart';
 import 'widget_owner.dart';
 import '../utils/couple_days.dart';
 import 'widget_photo_cache.dart';
+import 'live_photo.dart';
 import 'widget_photo_store.dart';
 import 'widget_image_limit.dart';
 import 'pair_widget_payload.dart';
@@ -169,7 +170,11 @@ class HomeWidgetService {
     try {
       final dir = await getApplicationSupportDirectory();
       for (final f in dir.listSync()) {
-        if (f is File && f.path.contains('/widget_src_')) {
+        if (f is File &&
+            (f.path.contains('/widget_src_') ||
+                RegExp(
+                  r'^love_[a-zA-Z0-9_-]+_(my|partner)_photo_path_[a-f0-9]+\.(jpg|gif)$',
+                ).hasMatch(f.uri.pathSegments.last))) {
           f.deleteSync();
         }
       }
@@ -797,6 +802,15 @@ class HomeWidgetService {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('${key}_cached_url');
       await prefs.remove('${key}_cached_wpath');
+      try {
+        _cleanupOldPairPhotos(
+          await getApplicationSupportDirectory().timeout(_ioStep),
+          key,
+          '',
+        );
+      } catch (_) {
+        // Отсутствие каталога не мешает снять фотографию.
+      }
       return '';
     }
     try {
@@ -819,14 +833,26 @@ class HomeWidgetService {
       // Размер важнее существования: оборванная запись оставляет нулевой файл,
       // и он залипал навсегда — «файл на месте» значило «в сеть не идём».
       final cachedSize = cachedExists ? File(cachedWPath).lengthSync() : 0;
-      if (photoCacheDecision(
-            url: url,
-            cachedUrl: cachedUrl,
-            cachedPath: cachedWPath,
-            cachedFileExists: cachedExists,
-            cachedFileSize: cachedSize,
-          ) ==
-          PhotoCacheAction.useCached) {
+      final animated =
+          Platform.isAndroid &&
+          key.startsWith('love_') &&
+          key.endsWith('_photo_path') &&
+          LivePhoto.isReference(url);
+      final sig = animated
+          ? LivePhoto.cacheSuffix(url)
+          : url.hashCode.toUnsigned(32).toRadixString(16);
+      final uniqueName = '${key}_$sig';
+      final currentFormat =
+          !animated || cachedWPath.endsWith('/$uniqueName.gif');
+      if (currentFormat &&
+          photoCacheDecision(
+                url: url,
+                cachedUrl: cachedUrl,
+                cachedPath: cachedWPath,
+                cachedFileExists: cachedExists,
+                cachedFileSize: cachedSize,
+              ) ==
+              PhotoCacheAction.useCached) {
         return cachedWPath;
       }
 
@@ -835,9 +861,6 @@ class HomeWidgetService {
       // держит старое изображение и не перерисовывается (баг «фото не
       // обновляется, пока стоит другое; уберёшь одно — второе оживает»). Меняя
       // путь при каждой смене фото, заставляем WidgetKit грузить свежее.
-      final sig = url.hashCode.toUnsigned(32).toRadixString(16);
-      final uniqueName = '${key}_$sig';
-
       // Один склад на всё приложение: экран и второй виджет-сервис берут ту же
       // картинку отсюда же, поэтому в сеть идёт только первый (widget_photo_store).
       // pb:// (PocketBase protected media) → HTTPS с file-токеном. Токен
@@ -854,7 +877,7 @@ class HomeWidgetService {
 
       if (bytes == null || bytes.length < kMinWidgetPhotoBytes) {
         if (noToken) return null;
-        debugPrint('pairImagePath($key): на складе пусто для $url');
+        debugPrint('pairImagePath: на складе пусто');
         // Прежнее живое фото лучше пустоты: один неудачный запрос не должен
         // стирать снимок с рабочего стола.
         return photoFallbackOnFailure(
@@ -865,12 +888,20 @@ class HomeWidgetService {
       }
 
       final dir = await getApplicationSupportDirectory().timeout(_ioStep);
-      final file = File('${dir.path}/$uniqueName.jpg');
+      final live = await LivePhoto.forWidget(
+        bytes: bytes,
+        key: key,
+        url: url,
+        android: Platform.isAndroid,
+      );
+      final filename = "$uniqueName.${live?.extension ?? 'jpg'}";
+      final file = File('${dir.path}/$filename');
       // Ужимаем ДО записи: расширению виджета отводят около 30 МБ, а снимок с
       // камеры в разжатом виде занимает под пятьдесят — расширение убивают, и
       // вместо фотографии остаётся серый прямоугольник. Предел зависит от
       // ключа: фото 1200 точек, аватарка 400 (widget_image_limit.dart).
-      final payload = await _shrinkForWidget(bytes, widgetImageMaxSide(key));
+      final payload =
+          live?.bytes ?? await _shrinkForWidget(bytes, widgetImageMaxSide(key));
       if (payload == null) {
         // Ужать не вышло. Класть оригинал нельзя — виджет умрёт по памяти;
         // оставляем на столе прежний снимок.
@@ -892,7 +923,7 @@ class HomeWidgetService {
       } catch (e) {
         debugPrint('pairImagePath($key): уборка контейнера не успела — $e');
       }
-      _cleanupOldPairPhotos(dir, key, '$uniqueName.jpg');
+      _cleanupOldPairPhotos(dir, key, filename);
 
       final widgetPath = await _toWidgetReadablePath(
         file.path,
@@ -900,12 +931,12 @@ class HomeWidgetService {
       ).timeout(_ioStep);
       await prefs.setString('${key}_cached_url', url);
       await prefs.setString('${key}_cached_wpath', widgetPath);
-      debugPrint('pairImagePath: $key → $widgetPath');
+      debugPrint('pairImagePath: cached');
       return widgetPath;
     } catch (e) {
       // Сюда попадает и недоступный мост App Group (MissingPluginException в
       // фоновом изоляте): затирать путь пустотой нельзя, иначе фото исчезает.
-      debugPrint('pairImagePath($key) failed: $e');
+      debugPrint('pairImagePath failed (${e.runtimeType})');
       final prefs = await SharedPreferences.getInstance();
       final prev = prefs.getString('${key}_cached_wpath') ?? '';
       final exists = prev.isNotEmpty && File(prev).existsSync();
@@ -997,7 +1028,7 @@ class HomeWidgetService {
     return '';
   }
 
-  /// Удаляет старые локальные файлы `<key>_*.jpg` (кроме [keepName]) из [dir] —
+  /// Удаляет старые локальные файлы `<key>_*.{jpg,gif}` (кроме [keepName]) из [dir] —
   /// чтобы уникальные имена фото не копились на диске.
   void _cleanupOldPairPhotos(Directory dir, String key, String keepName) {
     try {
@@ -1005,7 +1036,7 @@ class HomeWidgetService {
         if (f is! File) continue;
         final name = f.path.split(Platform.pathSeparator).last;
         if (name.startsWith('${key}_') &&
-            name.endsWith('.jpg') &&
+            (name.endsWith('.jpg') || name.endsWith('.gif')) &&
             name != keepName) {
           try {
             f.deleteSync();

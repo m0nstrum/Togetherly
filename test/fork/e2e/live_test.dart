@@ -11,6 +11,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:image/image.dart' as img;
+import 'package:love_app/services/live_photo.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -285,6 +287,63 @@ void main() {
       );
       expect(part.statusCode, 206);
       expect(part.bodyBytes, photo.sublist(70000, 70010));
+      // A regular encrypted GIF in the pair widget. The other phone learns
+      // its URL from widget_data, not from a local preference on the sender.
+      final encoder = img.GifEncoder();
+      for (final red in [20, 230, 160]) {
+        encoder.addFrame(
+          img.Image(width: LivePhoto.edge, height: LivePhoto.edge)
+            ..clear(img.ColorRgb8(red, 72, 196)),
+          duration: 16,
+        );
+      }
+      final gif = encoder.finish()!;
+      final alice = chat(env['SMOKE_ATOK']!, a);
+      final upload = await alice
+          .collection('media')
+          .create(
+            body: {'uid': a.uid, 'group_id': pair, 'kind': 'widget'},
+            files: [
+              http.MultipartFile.fromBytes(
+                'file',
+                gif,
+                filename: 'private-title.gif',
+              ),
+            ],
+          );
+      final name = upload.getStringValue('file');
+      expect(name, endsWith('.gif'));
+      expect(name, isNot(contains('private-title')));
+      final ref = 'pb://media/${upload.id}/$name';
+      final widget = await alice
+          .collection('widget_data')
+          .create(
+            body: {'group_id': pair, 'user_uid': a.uid, 'photo_url': ref},
+          );
+      final rawWidget = await bobPb.collection('widget_data').getOne(widget.id);
+      expect(rawWidget.getStringValue('photo_url'), startsWith(e2eFieldPrefix));
+      final partnerWidget = await bobChat
+          .collection('widget_data')
+          .getOne(widget.id);
+      final remote = partnerWidget.getStringValue('photo_url');
+      expect(remote, ref);
+      expect(LivePhoto.isReference(remote), isTrue);
+      final link =
+          '$url/api/files/${remote.substring(5)}?token=${await bobPb.files.getToken()}';
+      final stored = await http.readBytes(Uri.parse(link));
+      expect(stored.sublist(0, 8), mediaMagic);
+      final received = await http.readBytes(Uri.parse(await proxy.wrap(link)));
+      expect(received, gif);
+      for (final android in [true, false]) {
+        final payload = await LivePhoto.forWidget(
+          bytes: received,
+          key: 'love_${pair}_partner_photo_path',
+          url: remote,
+          android: android,
+        );
+        expect(payload?.extension, android ? 'gif' : 'jpg');
+        expect(img.decodeImage(payload!.bytes)?.width, LivePhoto.edge);
+      }
       await proxy.close();
 
       // Желание и «скучаю» через маршрут сервера (S9.4).
@@ -490,6 +549,8 @@ void main() {
           ])
             m: utf8.encode(m),
           'фото': photo.sublist(1000, 1032),
+          'анимация': gif.sublist(0, 64),
+          'ссылка на виджет': utf8.encode(ref),
         };
         final leaks = <String>[];
         for (final f in Directory(dataDir).listSync(recursive: true)) {

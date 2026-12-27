@@ -69,7 +69,7 @@
 | A12-3 | `screens/draw_screen.dart` (6,8 тыс.) | P2 | ⏳ |
 | A12-4 | `screens/chat_screen.dart` (5,2 тыс.) | P2 | ⏳ |
 | A12-5 | `screens/profile_screen.dart` (4,9 тыс.) | P2 | ⏳ |
-| A12-6 | `screens/home_screen.dart` (4,4 тыс.) | P2 | ⏳ |
+| A12-6 | `screens/home_screen.dart` (4,4 тыс.) | P2 | 🔧 Ветка product/private-live-photo на рассмотрении. 4363 → 3697 строк. [Общая форма отправки, камера, выбор места и работа с виджетами](design/LIVE_PHOTO.md). Остальные блоки предстоит разделить |
 | A12-7 | `screens/connect_partner_screen.dart` (3,6 тыс.) | P2 | 🔎 В варианте D6 экран короче 2 тыс. строк. Представление пары, переключатель, приглашения и QR вынесены в `screens/connect_partner_screen/`. Проверки жестов и переименования выполняются на самом экране. |
 | A12-8 | `screens/chest_screen.dart`, `screens/mood_calendar_screen.dart` (по 2,2 тыс.) | P2 | ⏳ |
 | A12-9 | `services/home_widget_service.dart` (4,8 тыс.), `services/pb_data_service.dart` (4,1 тыс.) — по областям | P2 | ⏳ после A11 (`pb_data_service` — поток «Ядро синхронизации») |

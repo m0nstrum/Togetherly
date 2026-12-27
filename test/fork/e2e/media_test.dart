@@ -233,6 +233,45 @@ void main() {
   });
 
   group('загрузка', () {
+    for (final kind in ['widget', 'widget_anim']) {
+      test(
+        '$kind отправляет кадры под ключом пары без имени исходника',
+        () async {
+          late String sent;
+          final pb = PocketBase(
+            'http://pb',
+            httpClientFactory: () => E2EHttpClient(
+              MockClient.streaming((req, body) async {
+                sent = utf8.decode(await body.toBytes(), allowMalformed: true);
+                return http.StreamedResponse(
+                  Stream.value(utf8.encode('{}')),
+                  200,
+                );
+              }),
+              codec: () async => RecordCodec(c, keys),
+              newId: () => 'mediaid00000001',
+            ),
+          );
+          await pb
+              .collection('media')
+              .create(
+                body: {'group_id': _gid, 'kind': kind},
+                files: [
+                  http.MultipartFile.fromBytes(
+                    'file',
+                    utf8.encode('GIF89aFRAME_CONTENT'),
+                    filename: 'PRIVATE_NAME.gif',
+                  ),
+                ],
+              );
+          expect(sent, contains('TTHE2EF1'));
+          expect(sent, contains('file.gif'));
+          expect(sent, isNot(contains('FRAME_CONTENT')));
+          expect(sent, isNot(contains('PRIVATE_NAME')));
+        },
+      );
+    }
+
     test('файл пары уходит шифром, аватар — личным ключом', () async {
       keys.add(PairKey('useraaaaaaaaaa', 0, c.symmetricKey()));
       final sent = <String, Uint8List>{};

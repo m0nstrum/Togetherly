@@ -133,6 +133,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        LivePhotoFrames.register(flutterEngine.dartExecutor.binaryMessenger)
         forkPictureInPicture?.close()
         val pipChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "tethered/picture_in_picture")
         forkPictureInPicture = ForkPictureInPicture(this, pipChannel)

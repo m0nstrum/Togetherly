@@ -19,7 +19,6 @@ import 'pb_auth_service.dart';
 import 'pb_data_service.dart';
 import 'pb_realtime_service.dart';
 import 'pocketbase_service.dart';
-import 'widget_anim_service.dart';
 
 /// Сервис синхронизации виджет-данных между партнёрами — на PocketBase
 /// (миграция §3): коллекция `widget_data` (live SSE, без лимитов). Авто-отправка
@@ -464,6 +463,7 @@ class WidgetService extends ChangeNotifier {
     required String url,
     required bool toPair,
     required bool toPartner,
+    List<String>? expectedCarousel,
     bool Function()? stillCurrent,
   }) async {
     if ((!toPair && !toPartner) ||
@@ -478,16 +478,9 @@ class WidgetService extends ChangeNotifier {
         if (toPartner) ...photoForPartnerFields([url]),
       },
       groupId: groupId,
+      expectedCarousel: toPartner ? expectedCarousel : null,
       stillCurrent: stillCurrent,
     );
-    if (ok && toPair) {
-      // Снимаем старую анимацию только после подтверждения записи.
-      try {
-        await WidgetAnimService.instance.clear();
-      } catch (_) {
-        // Отказ локального кэша не отменяет запись на сервере.
-      }
-    }
     return ok;
   }
 
@@ -561,10 +554,7 @@ class WidgetService extends ChangeNotifier {
       photoForPartnerFields(List.unmodifiable(urls)),
       groupId: _groupId,
       stillCurrent: stillCurrent,
-      beforeWrite: expected == null
-          ? null
-          : () =>
-                listEquals(expected, _myData?.sharedPhotos ?? const <String>[]),
+      expectedCarousel: expected,
     );
   }
 
@@ -629,7 +619,12 @@ class WidgetService extends ChangeNotifier {
   Future<void> clearStatus() => _updateField({'status': ''});
   Future<void> clearMood() => _updateField({'moodEmoji': '', 'moodLabel': ''});
   Future<void> clearMessage() => _updateField({'message': ''});
-  Future<void> clearPhoto() => _updateField(clearPairPhotoFields(_myData));
+  Future<bool> clearPhoto({bool Function()? stillCurrent, String? expected}) =>
+      _updateField(
+        clearPairPhotoFields(_myData),
+        stillCurrent: stillCurrent,
+        expectedPhoto: expected,
+      );
   Future<void> clearMusic() => _updateField({
     'musicTitle': '',
     'musicArtist': '',
@@ -658,7 +653,8 @@ class WidgetService extends ChangeNotifier {
     Map<String, dynamic> fields, {
     String? groupId,
     bool Function()? stillCurrent,
-    bool Function()? beforeWrite,
+    String? expectedPhoto,
+    List<String>? expectedCarousel,
     bool emitEvent =
         true, // legacy-параметр (FCM-триггер убран); сохранён для API
   }) async {
@@ -697,12 +693,19 @@ class WidgetService extends ChangeNotifier {
       // Запись в PB widget_data (upsert по group+uid). Партнёр видит изменение
       // через свой live SSE-листенер; фоновый пуш (убитый процесс) — через
       // PbPushService по SSE-дельте (мигрирует в §5), НЕ через Firebase-триггер.
-      final accepted = await _data.upsertWidget(targetGroupId, uid, {
-        'displayName': name,
-        'avatarUrl': avatar,
-        'gender': gender,
-        ...fields,
-      }, active: () => active() && (beforeWrite?.call() ?? true));
+      final accepted = await _data.upsertWidget(
+        targetGroupId,
+        uid,
+        {'displayName': name, 'avatarUrl': avatar, 'gender': gender, ...fields},
+        active: () =>
+            active() &&
+            (expectedPhoto == null || _myData?.photoUrl == expectedPhoto) &&
+            (expectedCarousel == null ||
+                listEquals(
+                  expectedCarousel,
+                  _myData?.sharedPhotos ?? const <String>[],
+                )),
+      );
 
       if (!accepted || !active()) return false;
 

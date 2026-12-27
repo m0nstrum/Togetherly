@@ -25,49 +25,42 @@ import es.antonborri.home_widget.HomeWidgetProvider
 class LoveWidgetProvider : HomeWidgetProvider() {
 
     companion object {
+        private val playing = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
         const val ACTION_PLAY_ANIM = "com.togetherly.love.PLAY_PAIR_ANIM"
     }
 
+    private fun playback(context: Context, data: SharedPreferences, id: Int) =
+        PairPlayback.read(id, context.filesDir) { data.getString(it, null) }
+
     override fun onReceive(context: Context, intent: android.content.Intent) {
-        if (intent.action == ACTION_PLAY_ANIM) {
-            val widgetData = es.antonborri.home_widget.HomeWidgetPlugin.getData(context)
-            val path = widgetData.getString(WidgetAnimPlayer.KEY_PATH, null)
-            val manifest = widgetData.getString(WidgetAnimPlayer.KEY_MANIFEST, null)
-            if (!WidgetAnimPlayer.ready(path, manifest)) return
-            val manager = AppWidgetManager.getInstance(context)
-            val ids = manager.getAppWidgetIds(
-                android.content.ComponentName(context, LoveWidgetProvider::class.java)
-            )
-            if (ids.isEmpty()) return
-            // goAsync даёт приёмнику около десяти секунд живого времени — на
-            // четыре секунды показа хватает, и не нужен ни сервис, ни
-            // уведомление в шторке.
-            val finish = goAsync()
-            Thread {
-                try {
-                    WidgetAnimPlayer.play(
-                        context = context,
-                        widgetIds = ids,
-                        path = path!!,
-                        manifest = manifest!!,
-                        imageViewId = R.id.my_bg_photo,
-                    ) {
-                        buildViews(
-                            context,
-                            widgetData,
-                            WidgetGroupHelper.getOrBind(
-                                context, "pair", ids.first(), "love"),
-                        )
-                    }
-                } catch (e: Exception) {
-                    Log.e("LoveWidgetProvider", "anim failed", e)
-                } finally {
-                    finish.finish()
-                }
-            }.start()
+        if (intent.action != ACTION_PLAY_ANIM) {
+            super.onReceive(context, intent)
             return
         }
-        super.onReceive(context, intent)
+        val id = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1)
+        if (id <= 0) return
+        val manager = AppWidgetManager.getInstance(context)
+        val component = android.content.ComponentName(context, LoveWidgetProvider::class.java)
+        if (id !in manager.getAppWidgetIds(component)) return
+        val prefs = es.antonborri.home_widget.HomeWidgetPlugin.getData(context)
+        val target = playback(context, prefs, id) ?: return
+        if (!playing.add(id)) return
+        val finish = goAsync()
+        Thread {
+            try {
+                PairPhotoPlayer.play(context, target) {
+                    playback(context, prefs, id) == target
+                }
+            } catch (_: Exception) {
+                // A missing file, host restart or Binder limit leaves a still.
+                Log.w("LoveWidgetProvider", "Playback interrupted")
+            } catch (_: OutOfMemoryError) {
+                Log.w("LoveWidgetProvider", "Playback unavailable")
+            } finally {
+                playing.remove(id)
+                finish.finish()
+            }
+        }.start()
     }
 
     override fun onUpdate(
@@ -82,6 +75,7 @@ class LoveWidgetProvider : HomeWidgetProvider() {
                     context,
                     widgetData,
                     WidgetGroupHelper.getOrBind(context, "pair", widgetId, "love"),
+                    widgetId,
                 )
             } catch (e: Exception) {
                 Log.e("LoveWidgetProvider", "onUpdate error", e)
@@ -107,22 +101,23 @@ class LoveWidgetProvider : HomeWidgetProvider() {
         context: Context,
         widgetData: SharedPreferences,
         groupId: String,
+        widgetId: Int,
     ): RemoteViews {
-        // Пока приложение не разложило ключи по паре (свежая установка сборки,
-        // ещё не было ни одного захода), читаем старые общие — иначе виджет
-        // опустеет до первого открытия приложения.
-        val byPair = groupId.isNotEmpty() &&
-            widgetData.getString("love_${groupId}_ready", null) == "1"
-        fun key(name: String) = if (byPair) "love_${groupId}_$name" else name
+        // A widget pinned to A must never borrow B's photo while A is loading.
+        val ready = widgetData.getString("love_${groupId}_ready", null)
+        val bound = groupId.isNotEmpty() && groupId != WidgetGroupHelper.SOLO
+        val byPair = bound && ready == "1"
+        val shared = bound && ready.isNullOrEmpty() &&
+            groupId == widgetData.getString("love_widget_group_id", null) &&
+            (widgetData.getString("love_latest_group", null) ?: groupId) == groupId
+        fun key(name: String) = when {
+            byPair -> "love_${groupId}_$name"
+            shared -> name
+            else -> "love.pending.$name"
+        }
 
         return RemoteViews(context.packageName, R.layout.love_widget).apply {
-
-            // Живое фото (короткое видео или гифка) приезжает раскадровкой:
-            // один webp с кадрами плюс манифест. Готовит его сервер, здесь мы
-            // только показываем — см. WidgetAnimPlayer.
-            val animPath = widgetData.getString(WidgetAnimPlayer.KEY_PATH, null)
-            val animManifest = widgetData.getString(WidgetAnimPlayer.KEY_MANIFEST, null)
-            val animReady = WidgetAnimPlayer.ready(animPath, animManifest)
+            val animReady = byPair && playback(context, widgetData, widgetId)?.group == groupId
 
             // Тап: у живого фото он проигрывает кадры, у обычного открывает
             // настройки виджета в приложении (вкладка «Виджеты», карточка
@@ -131,8 +126,9 @@ class LoveWidgetProvider : HomeWidgetProvider() {
             val pendingIntent = if (animReady) {
                 android.app.PendingIntent.getBroadcast(
                     context,
-                    1,
+                    widgetId,
                     android.content.Intent(context, LoveWidgetProvider::class.java)
+                        .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
                         .setAction(ACTION_PLAY_ANIM),
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or
                         android.app.PendingIntent.FLAG_IMMUTABLE,
@@ -188,12 +184,7 @@ class LoveWidgetProvider : HomeWidgetProvider() {
                 .takeIf { !it.isNullOrEmpty() }
             // У живого фото фоном стоит первый кадр: в покое виджет выглядит
             // как обычная фотография, движение начинается по нажатию.
-            val myBgBitmap = if (animReady) {
-                WidgetAnimPlayer.firstFrame(animPath!!, animManifest!!)
-                    ?: loadScaledBitmap(myPhotoPath, 220)
-            } else {
-                loadScaledBitmap(myPhotoPath, 220)
-            }
+            val myBgBitmap = loadScaledBitmap(myPhotoPath, 220)
             // Цвет подписи считаем по самой фотографии: на светлом кадре
             // белые буквы пропадали (жалоба от @Vidming). Способ тот же, что и
             // у текста в чате — контраст по WCAG.

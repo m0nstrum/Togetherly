@@ -1,257 +1,442 @@
-import '../dict_strings.dart' show ruEn; // fork: accessible action labels
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../dict_strings.dart';
+import '../fork/system_settings.dart';
 import '../services/locale_service.dart';
 import '../theme/app_theme.dart';
-import '../theme/fonts.dart';
 import '../theme/profile_theme.dart';
 import '../widgets/common/m3_loading.dart';
 import '../widgets/unfold/unfold_route.dart';
+import 'home/snap_camera.dart';
 
-/// Съёмка снапа: удержание кнопки пишет ролик на пару секунд.
-///
-/// Быстрое фото на главной снимает системная камера через `image_picker` — там
-/// снимок и так уходит в один тап. Ролик так не снять: `pickVideo` открывает
-/// системную камеру, где запись включается и выключается отдельными нажатиями,
-/// а нужно именно удержание. Поэтому здесь своё превью на пакете `camera`.
-///
-/// Предел в три секунды не выдуман: ролик уезжает живым фото в парный виджет,
-/// а сервер режет его на восемнадцать кадров (usecase/widgetanim на сервере). Длиннее
-/// — и движение распадётся на слайд-шоу.
+/// No recording on entry or resume. A successful clip goes to the composer,
+/// which shows the exact animation before any network request.
 class SnapCaptureScreen extends StatefulWidget {
-  const SnapCaptureScreen({super.key, required this.theme});
+  const SnapCaptureScreen({
+    super.key,
+    required this.theme,
+    this.open = openSnapCamera,
+    this.settings = openSystemAppSettings,
+  });
 
   final AppTheme theme;
+  final Future<bool> Function() settings;
+  final Future<SnapCamera> Function(bool front) open;
 
   @override
   State<SnapCaptureScreen> createState() => _SnapCaptureScreenState();
 }
 
+enum _Stage { opening, ready, starting, recording, stopping, failed }
+
 class _SnapCaptureScreenState extends State<SnapCaptureScreen>
-    with SingleTickerProviderStateMixin {
-  CameraController? _cam;
-  List<CameraDescription> _cameras = const [];
-  int _index = 0;
-  bool _recording = false;
-  bool _failed = false;
-
-  /// Палец ушёл раньше, чем камера подняла запись.
-  bool _stopRequested = false;
-
-  /// Кольцо вокруг кнопки: три секунды на полный круг.
-  late final AnimationController _ring = AnimationController(
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static const _maxClip = Duration(seconds: 3);
+  static const _minClip = Duration(milliseconds: 480);
+  late final _ring = AnimationController(
     vsync: this,
-    duration: maxClip,
+    duration: _maxClip,
+    animationBehavior: AnimationBehavior.preserve,
   );
+  Future<void> _work = Future.value();
+  SnapCamera? _camera;
+  _Stage _stage = _Stage.opening;
+  bool _front = true;
+  bool _denied = false;
+  bool _settingsRequested = false;
+  bool _visible = true;
+  int _generation = 0;
+  bool _released = false;
+  bool _holding = false;
+  String? _message;
+  Timer? _short;
+  Timer? _limit;
 
-  static const Duration maxClip = Duration(seconds: 3);
+  bool get _busy => _stage == _Stage.starting || _stage == _Stage.recording;
+  bool _current(int generation) =>
+      mounted && _visible && _generation == generation;
 
   @override
   void initState() {
     super.initState();
-    _ring.addStatusListener((s) {
-      // Дошли до края — останавливаем сами, чтобы ролик не рос дальше предела.
-      if (s == AnimationStatus.completed && _recording) _stop();
-    });
-    _start();
+    WidgetsBinding.instance.addObserver(this);
+    _open();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _visible = false;
+    _releaseCamera();
     _ring.dispose();
-    _cam?.dispose();
     super.dispose();
   }
 
-  Future<void> _start() async {
-    try {
-      _cameras = await availableCameras();
-      if (!mounted) return;
-      if (_cameras.isEmpty) {
-        setState(() => _failed = true);
-        return;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The permission dialog itself can put the app briefly into inactive.
+    // Wait for that result instead of opening a second permission request.
+    if (state == AppLifecycleState.inactive && _stage == _Stage.opening) return;
+    final visible = state == AppLifecycleState.resumed;
+    if (_visible == visible || !mounted) return;
+    _visible = visible;
+    if (_stage == _Stage.failed && !_settingsRequested) return;
+    if (visible) {
+      _settingsRequested = false;
+      _open();
+    } else {
+      if (_busy || _stage == _Stage.stopping) {
+        _message = trKey('snapInterrupted');
       }
-      // Начинаем с фронтальной: снап у пары почти всегда про лицо.
-      _index = _cameras.indexWhere(
-        (c) => c.lensDirection == CameraLensDirection.front,
-      );
-      if (_index < 0) _index = 0;
-      await _open(_index);
-    } catch (e) {
-      debugPrint('SnapCapture: камера не поднялась — $e');
-      if (mounted) setState(() => _failed = true);
+      _releaseCamera();
+      setState(() => _stage = _Stage.opening);
     }
   }
 
-  Future<void> _open(int index) async {
-    await _cam?.dispose();
-    final controller = CameraController(
-      _cameras[index],
-      // Средним качеством: ролик всё равно уедет в раскадровку 300 px, а
-      // высокое разрешение только раздувает файл и упирается в предел 25 МБ.
-      ResolutionPreset.medium,
-      enableAudio: false,
-    );
-    await controller.initialize();
-    if (!mounted) {
-      await controller.dispose();
-      return;
+  void _clearTimers() {
+    _limit?.cancel();
+    _short?.cancel();
+    _ring.reset();
+  }
+
+  void _releaseCamera() {
+    _generation++;
+    _clearTimers();
+    _holding = false;
+    final old = _camera;
+    _camera = null;
+    if (old != null) {
+      _work = _work.then((_) => _close(old));
     }
-    setState(() {
-      _cam = controller;
-      _index = index;
+  }
+
+  static Future<void> _close(SnapCamera camera) async {
+    try {
+      await camera.close();
+    } catch (_) {
+      // The OS may already have taken over the camera.
+    }
+  }
+
+  void _open({bool switchSide = false}) {
+    if (!_visible || (switchSide && _stage != _Stage.ready)) return;
+    _denied = false;
+    _settingsRequested = false;
+    if (switchSide) _front = !_front;
+    if (_stage == _Stage.failed || switchSide) _message = null;
+    _releaseCamera();
+    final generation = _generation;
+    setState(() => _stage = _Stage.opening);
+    _work = _work.then((_) async {
+      if (!_current(generation)) return;
+      try {
+        final next = await widget.open(_front);
+        if (!mounted || !_current(generation)) {
+          await _close(next);
+          return;
+        }
+        setState(() {
+          _camera = next;
+          _front = next.front;
+          _stage = _Stage.ready;
+        });
+      } catch (e) {
+        if (!mounted || !_current(generation)) return;
+        setState(() {
+          _denied = cameraAccessDenied(e);
+          _message = _denied
+              ? LocaleService.current.cameraPermissionDenied
+              : trKey('snapUnavailable');
+          _stage = _Stage.failed;
+        });
+      }
     });
   }
 
-  Future<void> _flip() async {
-    if (_cameras.length < 2 || _recording) return;
-    await _open((_index + 1) % _cameras.length);
-  }
-
-  Future<void> _hold() async {
-    final cam = _cam;
-    if (cam == null || _recording || !cam.value.isInitialized) return;
-    _stopRequested = false;
-    HapticFeedback.mediumImpact();
+  Future<void> _settings() async {
+    if (_settingsRequested) return;
+    _settingsRequested = true;
     try {
-      await cam.startVideoRecording();
-      if (!mounted) return;
-      setState(() => _recording = true);
-      _ring.forward(from: 0);
-      // Камера поднимается не мгновенно, и палец успевает уйти раньше. Без
-      // этой проверки отпускание пропадало впустую, кольцо докручивало свои
-      // три секунды и закрывало экран роликом, которого никто не просил.
-      if (_stopRequested) await _stop();
-    } catch (e) {
-      debugPrint('SnapCapture: запись не началась — $e');
+      if (!await widget.settings()) _settingsRequested = false;
+    } catch (_) {
+      _settingsRequested = false;
     }
   }
 
-  Future<void> _stop() async {
-    final cam = _cam;
-    if (cam == null) return;
-    if (!_recording) {
-      // Запись ещё стартует — остановит её сам `_hold`, как только дождётся.
-      _stopRequested = true;
+  void _fail() {
+    _message = trKey('snapInterrupted');
+    _releaseCamera();
+    setState(() => _stage = _Stage.failed);
+  }
+
+  void _start({bool hold = false}) {
+    final camera = _camera;
+    if (camera == null || _stage != _Stage.ready || !_visible) return;
+    final generation = _generation;
+    _holding = hold;
+    _released = false;
+    setState(() {
+      _message = null;
+      _stage = _Stage.starting;
+    });
+    HapticFeedback.mediumImpact().ignore();
+    _work = _work.then((_) async {
+      if (!_current(generation)) return;
+      try {
+        await camera.start();
+        if (!mounted || !_current(generation)) return;
+        setState(() => _stage = _Stage.recording);
+        // Keep real time independent from animation speed, frame rate and
+        // the accessibility preference for reduced motion.
+        _short = Timer(_minClip, () {});
+        _limit = Timer(_maxClip, _stop);
+        _ring.forward(from: 0);
+        if (_released) _stop();
+      } catch (_) {
+        if (mounted && _current(generation)) _fail();
+      }
+    });
+  }
+
+  void _letGo() {
+    if (_holding) _stop();
+  }
+
+  void _stop() {
+    final camera = _camera;
+    if (camera == null || !_visible || !_busy) return;
+    _holding = false;
+    if (_stage == _Stage.starting) {
+      _released = true;
       return;
     }
-    _stopRequested = false;
-    _ring.stop();
-    setState(() => _recording = false);
-    try {
-      final file = await cam.stopVideoRecording();
-      if (!mounted) return;
-      // Совсем короткое нажатие роликом не считается: пусть человек подержит.
-      if (_ring.value < 0.16) {
-        _ring.value = 0;
-        return;
+    final generation = _generation;
+    final tooShort = _short?.isActive ?? true;
+    _clearTimers();
+    setState(() => _stage = _Stage.stopping);
+    _work = _work.then((_) async {
+      if (!_current(generation)) return;
+      try {
+        final path = await camera.stop();
+        if (!mounted ||
+            !_current(generation) ||
+            ModalRoute.of(context)?.isCurrent != true) {
+          File(path).delete().ignore();
+          if (mounted && _current(generation)) _fail();
+          return;
+        }
+        if (tooShort) {
+          File(path).delete().ignore();
+          setState(() {
+            _stage = _Stage.ready;
+            _message = trKey('snapShort');
+          });
+          return;
+        }
+        Navigator.of(context).pop(path);
+      } catch (_) {
+        if (mounted && _current(generation)) _fail();
       }
-      Navigator.of(context).pop(file.path);
-    } catch (e) {
-      debugPrint('SnapCapture: запись не остановилась — $e');
-      _ring.value = 0;
-    }
+    });
+  }
+
+  void _cancel() {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _visible = false;
+    _releaseCamera();
+    Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
-    final cs = ProfileTheme.schemeFor(widget.theme);
     final s = LocaleService.current;
-    final cam = _cam;
-
-    // Съёмка чёрная: окно перехода под ней тоже должно быть чёрным.
+    final camera = _camera;
     UnfoldTint.claim(context, Colors.black);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          if (_failed)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 32),
-                child: Text(
-                  s.cameraPermissionDenied,
-                  textAlign: TextAlign.center,
-                  style: AppFonts.onest(size: 14, color: Colors.white70),
-                ),
-              ),
-            )
-          else if (cam == null || !cam.value.isInitialized)
-            const Center(child: M3Loading(color: Colors.white, size: 48))
-          else
-            ClipRect(
-              child: FittedBox(
-                fit: BoxFit.cover,
-                child: SizedBox(
-                  width: cam.value.previewSize?.height ?? 1,
-                  height: cam.value.previewSize?.width ?? 1,
-                  child: CameraPreview(cam),
-                ),
-              ),
-            ),
+          if (camera != null) camera.preview(),
           SafeArea(
+            minimum: const EdgeInsets.all(8),
             child: Column(
               children: [
                 Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    IconButton(
-                      tooltip: ruEn('Закрыть', 'Close'),
-                      onPressed: () => Navigator.of(context).pop(),
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Colors.white,
-                      ),
-                    ),
-                    const Spacer(),
-                    if (_cameras.length > 1)
-                      IconButton(
-                        tooltip: ruEn('Переключить камеру', 'Switch camera'),
-                        onPressed: _flip,
-                        icon: const Icon(
-                          Icons.cameraswitch_rounded,
-                          color: Colors.white,
-                        ),
+                    _control(Icons.close_rounded, s.close, _cancel),
+                    if (camera?.canSwitch == true && _stage == _Stage.ready)
+                      _control(
+                        Icons.cameraswitch_rounded,
+                        trKey('snapChangeLens'),
+                        () => _open(switchSide: true),
                       ),
                   ],
                 ),
-                const Spacer(),
-                Text(
-                  _recording ? s.snapRecording : s.snapHoldToRecord,
-                  style: AppFonts.onest(
-                    size: 14,
-                    weight: 600,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 18),
-                GestureDetector(
-                  onLongPressStart: (_) => _hold(),
-                  onLongPressEnd: (_) => _stop(),
-                  onLongPressCancel: _stop,
-                  child: AnimatedBuilder(
-                    animation: _ring,
-                    builder: (context, _) => CustomPaint(
-                      size: const Size(96, 96),
-                      painter: _ShutterPainter(
-                        color: cs.primary,
-                        progress: _ring.value,
-                        recording: _recording,
+                Expanded(
+                  child: switch (_stage) {
+                    _Stage.opening => const Center(
+                      child: M3Loading(color: Colors.white, size: 44),
+                    ),
+                    _Stage.failed => Center(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _label(
+                              _denied && MediaQuery.sizeOf(context).height < 400
+                                  ? trKey('snapDenied')
+                                  : _message!,
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              alignment: WrapAlignment.center,
+                              spacing: 12,
+                              runSpacing: 4,
+                              children: [
+                                if (_denied)
+                                  TextButton(
+                                    onPressed: _settings,
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      minimumSize: const Size(140, 48),
+                                    ),
+                                    child: Text(
+                                      s.openSystemSettings,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ),
+                                FilledButton(
+                                  onPressed: _open,
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.white,
+                                    foregroundColor: Colors.black,
+                                    minimumSize: const Size(140, 48),
+                                  ),
+                                  child: Text(s.retry),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
+                    _ => _controls(context),
+                  },
                 ),
-                const SizedBox(height: 26),
               ],
             ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _control(IconData icon, String label, VoidCallback tap) => IconButton(
+    onPressed: tap,
+    tooltip: label,
+    style: IconButton.styleFrom(
+      foregroundColor: Colors.white,
+      backgroundColor: Colors.black87,
+      minimumSize: const Size.square(48),
+    ),
+    icon: Icon(icon),
+  );
+
+  Widget _label(String text) => Semantics(
+    liveRegion: true,
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black87,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 14),
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+            color: Colors.white,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _controls(BuildContext context) {
+    final text = switch (_stage) {
+      _Stage.starting => trKey('snapStarting'),
+      _Stage.recording => LocaleService.current.snapRecording,
+      _Stage.stopping => trKey('snapFinishing'),
+      _ => _message ?? trKey('snapRecordHelp'),
+    };
+    final canTap = _busy || _stage == _Stage.ready;
+    final tap = _busy ? _stop : () => _start();
+    final scheme = ProfileTheme.schemeFor(widget.theme);
+    final shutter = Semantics(
+      key: const ValueKey('snap-shutter'),
+      button: true,
+      enabled: canTap,
+      label: trKey(_busy ? 'snapStopRecording' : 'snapRecord'),
+      onTap: canTap ? tap : null,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        onTap: canTap ? tap : null,
+        onLongPressStart: (_) => _start(hold: true),
+        onLongPressEnd: (_) => _letGo(),
+        onLongPressCancel: _letGo,
+        child: AnimatedBuilder(
+          animation: _ring,
+          builder: (_, _) => CustomPaint(
+            size: const Size.square(96),
+            painter: _ShutterPainter(
+              color: scheme.primary,
+              progress: _ring.value,
+              recording: _busy,
+            ),
+          ),
+        ),
+      ),
+    );
+    final message = SingleChildScrollView(child: _label(text));
+    return LayoutBuilder(
+      builder: (_, box) {
+        if (box.maxHeight < 315 && box.maxWidth >= 260) {
+          final compact = _stage == _Stage.ready && _message == null
+              ? trKey('snapBrief')
+              : text;
+          return Row(
+            children: [
+              Expanded(
+                child: Align(
+                  alignment: AlignmentDirectional.bottomStart,
+                  child: SingleChildScrollView(child: _label(compact)),
+                ),
+              ),
+              const SizedBox(width: 20),
+              shutter,
+            ],
+          );
+        }
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            Flexible(child: message),
+            const SizedBox(height: 12),
+            shutter,
+            const SizedBox(height: 12),
+          ],
+        );
+      },
     );
   }
 }
@@ -271,31 +456,36 @@ class _ShutterPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final center = size.center(Offset.zero);
     final r = size.width / 2;
-
+    canvas.drawCircle(center, r, Paint()..color = Colors.black87);
     canvas.drawCircle(
       center,
-      r - 3,
+      r - 4,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 4
-        ..color = Colors.white.withValues(alpha: 0.6),
+        ..color = Colors.white,
     );
-    // Кружок внутри сжимается на записи — знакомый жест из мессенджеров.
-    canvas.drawCircle(
-      center,
-      recording ? r * 0.42 : r * 0.66,
-      Paint()..color = recording ? color : Colors.white,
-    );
+    if (recording) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: center, width: r * .8, height: r * .8),
+          const Radius.circular(7),
+        ),
+        Paint()..color = Colors.white,
+      );
+    } else {
+      canvas.drawCircle(center, r * .72, Paint()..color = Colors.white);
+    }
     if (progress > 0) {
       canvas.drawArc(
-        Rect.fromCircle(center: center, radius: r - 3),
+        Rect.fromCircle(center: center, radius: r - 4),
         -math.pi / 2,
         math.pi * 2 * progress,
         false,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeCap = StrokeCap.round
-          ..strokeWidth = 4
+          ..strokeWidth = 5
           ..color = color,
       );
     }
@@ -303,5 +493,7 @@ class _ShutterPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_ShutterPainter old) =>
-      old.progress != progress || old.recording != recording;
+      old.progress != progress ||
+      old.recording != recording ||
+      old.color != color;
 }
