@@ -6,6 +6,75 @@
 // на экране не бывает.
 
 const Map<String, Map<String, String>> widgetScreenStrings = {
+  'widgetLockScreen': {
+    'ru': 'Экран блокировки',
+    'en': 'Lock screen',
+    'pt': 'Tela de bloqueio',
+    'it': 'Schermata di blocco',
+    'es': 'Pantalla de bloqueo',
+    'fr': 'Écran verrouillé',
+    'de': 'Sperrbildschirm',
+  },
+  'widgetMine': {
+    'ru': 'Мои виджеты',
+    'en': 'My widgets',
+    'pt': 'Meus widgets',
+    'it': 'I miei widget',
+    'es': 'Mis widgets',
+    'fr': 'Mes widgets',
+    'de': 'Meine Widgets',
+  },
+  'widgetBrowse': {
+    'ru': 'Выбрать виджет',
+    'en': 'Choose a widget',
+    'pt': 'Escolher widget',
+    'it': 'Scegli un widget',
+    'es': 'Elegir un widget',
+    'fr': 'Choisir un widget',
+    'de': 'Widget auswählen',
+  },
+  'widgetEmpty': {
+    'ru': 'Здесь появятся виджеты, которые вы добавите на рабочий стол.',
+    'en': 'Widgets you add to your home screen will appear here.',
+    'pt': 'Os widgets adicionados à tela inicial aparecerão aqui.',
+    'it': 'Qui vedrai i widget che aggiungi alla schermata Home.',
+    'es': 'Aquí verás los widgets que añadas a la pantalla de inicio.',
+    'fr': 'Les widgets ajoutés à votre écran d’accueil apparaîtront ici.',
+    'de': 'Hier siehst du die Widgets, die du zum Startbildschirm hinzufügst.',
+  },
+  'widgetUnavailable': {
+    'ru':
+        'Не удалось получить список. Настройки доступны во вкладке «Добавить».',
+    'en':
+        'Couldn’t load your widgets. You can still change settings under Add.',
+    'pt':
+        'Não foi possível carregar os widgets. Os ajustes estão em Adicionar.',
+    'it': 'Impossibile caricare i widget. Trovi le impostazioni in Aggiungi.',
+    'es':
+        'No se pudieron cargar los widgets. Los ajustes siguen disponibles en Añadir.',
+    'fr':
+        'Impossible de charger les widgets. Les réglages restent accessibles dans Ajouter.',
+    'de':
+        'Widgets konnten nicht geladen werden. Die Einstellungen findest du unter „Hinzufügen“.',
+  },
+  'widgetAutosave': {
+    'ru': 'Автосохранение',
+    'en': 'Auto-save',
+    'pt': 'Salvamento automático',
+    'it': 'Salvataggio automatico',
+    'es': 'Guardado automático',
+    'fr': 'Enregistrement automatique',
+    'de': 'Automatisch speichern',
+  },
+  'widgetInstalled': {
+    'ru': 'На устройстве',
+    'en': 'On this device',
+    'pt': 'Neste dispositivo',
+    'it': 'Su questo dispositivo',
+    'es': 'En este dispositivo',
+    'fr': 'Sur cet appareil',
+    'de': 'Auf diesem Gerät',
+  },
   // Подсказки на пустой половине парного виджета (PairWidgetHint.kt).
   'loveHintFailTitle': {
     'ru': 'Фото не загрузилось',

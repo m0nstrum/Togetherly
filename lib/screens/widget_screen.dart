@@ -70,6 +70,10 @@ import 'widget_screen/text_editor_sheet.dart';
 import 'widget_screen/photo_source_sheet.dart';
 import 'widget_screen/photo_destination_sheet.dart';
 import 'widget_screen/music_editor_sheet.dart';
+import '../models/ios_widget_gaps.dart';
+import '../theme/motion.dart';
+import 'widget_screen/installed_widgets.dart';
+import 'widget_screen/widget_hub.dart';
 import 'widget_screen/catalog.dart';
 import 'widget_screen/catalog_panels.dart';
 import 'widget_screen/controls.dart';
@@ -154,9 +158,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     if (mounted) setState(() {});
   }
 
-  // Скролл галереи + ключ карточки «Парный виджет» — чтобы прокрутить к ней
-  // при открытии по тапу на виджет рабочего стола.
-  final ScrollController _galleryScrollController = ScrollController();
+  final _hub = GlobalKey<WidgetHubState>();
   final GlobalKey _pairWidgetKey = GlobalKey();
 
   bool _canPinWidgets = false;
@@ -164,6 +166,7 @@ class _WidgetScreenState extends State<WidgetScreen>
   late final _pinConfirmation = ForkWidgetPinConfirmation(
     installed: HomeWidget.getInstalledWidgets,
     confirmed: () async {
+      _hub.currentState?.refresh();
       await LevelService.instance.award(XpAction.setWidget);
       await UiPrefs.markWidgetPinned();
       if (mounted)
@@ -278,14 +281,17 @@ class _WidgetScreenState extends State<WidgetScreen>
   /// Разворачивает карточку «Парный виджет» и прокручивает к ней.
   void _openPairEditor() {
     if (!mounted) return;
+    _hub.currentState?.showCatalog();
     _panels.open(WidgetPanels.pairWidget);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = _pairWidgetKey.currentContext;
       if (ctx != null) {
         Scrollable.ensureVisible(
           ctx,
-          duration: const Duration(milliseconds: 400),
-          curve: Curves.easeInOut,
+          duration: MediaQuery.disableAnimationsOf(ctx)
+              ? Duration.zero
+              : Motion.medium4,
+          curve: Motion.standard,
           alignment: 0.0,
         );
       }
@@ -417,6 +423,7 @@ class _WidgetScreenState extends State<WidgetScreen>
     // стол) — обновляем список виджетов, чтобы новый виджет появился сразу.
     if (state == AppLifecycleState.resumed) {
       _loadPhotoDayWidgets();
+      _hub.currentState?.refresh();
       unawaited(_checkPinnedWidgets());
     }
   }
@@ -750,7 +757,6 @@ class _WidgetScreenState extends State<WidgetScreen>
     _timerService.removeListener(_onDataChanged);
     _moodService.removeListener(_onDataChanged);
     _mascotService.removeListener(_onDataChanged);
-    _galleryScrollController.dispose();
     _panels.dispose();
     super.dispose();
   }
@@ -820,78 +826,39 @@ class _WidgetScreenState extends State<WidgetScreen>
               ),
         SafeArea(
           bottom: false,
-          child: Column(
-            children: [
-              _buildHeader(),
-              Expanded(
-                child: SingleChildScrollView(
-                  controller: _galleryScrollController,
-                  physics: const BouncingScrollPhysics(),
-                  padding: EdgeInsets.fromLTRB(
-                    20,
-                    8,
-                    20,
-                    120 + MediaQuery.of(context).padding.bottom,
-                  ),
-                  child: Column(
-                    children: [
-                      // ── Виджетов нет у системы, а не у нас ──
-                      IosWidgetsUnavailable(cs: _cs),
-                      // ── Открытки ──
-                      _buildPostcardBanner(),
-                      const SizedBox(height: 16),
-                      // ── Галерея виджетов рабочего стола ──
-                      _buildWidgetGallery(),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+          child: WidgetHub(
+            key: _hub,
+            cs: _cs,
+            service: _ws,
+            paired: _pair.isPaired,
+            supported:
+                !Platform.isIOS ||
+                iosWidgetsSupported(Platform.operatingSystemVersion),
+            catalog: _buildWidgetGallery,
+            onPostcard: _openPostcard,
+            editors: {
+              InstalledKind.petal: _buildTimerSelector,
+              // AppWidgetManager возвращает виджеты всех пар. Редактор
+              // экземпляра доступен только для текущей группы.
+              if ((_pair.isPaired || _pair.isSolo) &&
+                  (!Platform.isAndroid || _photoDay.personalIds.isNotEmpty))
+                InstalledKind.ownPhoto: _buildPhotoDayExpandedContent,
+              if (_pair.isPaired) ...{
+                InstalledKind.pair: _buildPairWidgetExpandedContent,
+                InstalledKind.days: _buildDaysPhotosCard,
+                if (!Platform.isAndroid || _photoDay.partnerIds.isNotEmpty)
+                  InstalledKind.partnerPhoto: _buildPartnerPhotoExpandedContent,
+                InstalledKind.grid: _buildPhotoGridExpandedContent,
+              },
+            },
+            actions: {
+              InstalledKind.timer: _openTimerSelectorSheet,
+              if (_pair.isPaired && PlusService.instance.active)
+                InstalledKind.note: _editNote,
+            },
           ),
         ),
       ],
-    );
-  }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // HEADER
-  // ════════════════════════════════════════════════════════════════════════════
-
-  /// Шапка каталога.
-  ///
-  /// Раньше это была строка ростом с четверть экрана: квадрат-иконка,
-  /// «Виджеты» кеглем 30 и рядом текстовая кнопка «Сбросить» такого же веса,
-  /// как заголовок. Сброс стирает всё содержимое виджета — действие редкое и
-  /// необратимое, кричать ему незачем, поэтому оно ушло в иконку с подсказкой.
-  Widget _buildHeader() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 8, 12, 4),
-      child: Row(
-        children: [
-          Text(
-            _s.widgetsTitle,
-            style: TextStyle(
-              fontFamily: 'Unbounded',
-              fontSize: 24,
-              fontWeight: FontWeight.w800,
-              fontVariations: const [FontVariation('wght', 800)],
-              letterSpacing: -0.8,
-              color: _cs.onSurface,
-            ),
-          ),
-          const Spacer(),
-          if (_ws.myData != null && !_ws.myData!.isEmpty)
-            IconButton(
-              onPressed: _confirmClearAll,
-              tooltip: _s.resetWidget,
-              icon: Icon(
-                Icons.restart_alt_rounded,
-                size: 22,
-                color: _cs.onSurfaceVariant,
-              ),
-            ),
-        ],
-      ),
     );
   }
 
@@ -916,12 +883,14 @@ class _WidgetScreenState extends State<WidgetScreen>
             children: [
               Icon(Icons.phone_android_rounded, size: 14, color: _t.textMuted),
               const SizedBox(width: 6),
-              Text(
-                _s.desktopPreview,
-                style: AppFonts.onest(
-                  size: 12,
-                  weight: 600,
-                  color: _t.textMuted,
+              Expanded(
+                child: Text(
+                  _s.desktopPreview,
+                  style: AppFonts.onest(
+                    size: 12,
+                    weight: 600,
+                    color: _cs.onSurfaceVariant,
+                  ),
                 ),
               ),
             ],
@@ -1336,6 +1305,11 @@ class _WidgetScreenState extends State<WidgetScreen>
     });
   }
 
+  Future<void> _editNote() async {
+    await showNoteEditorSheet(context, groupId: _pair.pairId);
+    if (mounted) await _loadNote();
+  }
+
   /// Заметка на двоих, карточкой M3.
   Widget _cardNote(bool locked) => _buildGalleryItem(
     title: _s.tgNoteTitle,
@@ -1353,10 +1327,7 @@ class _WidgetScreenState extends State<WidgetScreen>
         ? (
             label: _s.tgNoteWrite,
             icon: Icons.edit_note_rounded,
-            onTap: () async {
-              await showNoteEditorSheet(context, groupId: _pair.pairId);
-              await _loadNote();
-            },
+            onTap: _editNote,
           )
         : null,
     sizes: [
@@ -1764,45 +1735,19 @@ class _WidgetScreenState extends State<WidgetScreen>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(left: 2, top: 6, bottom: 14),
-          child: Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: _cs.secondaryContainer,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  Icons.dashboard_customize_rounded,
-                  size: 18,
-                  color: _cs.onSecondaryContainer,
-                ),
+          padding: const EdgeInsets.fromLTRB(4, 8, 4, 12),
+          child: Semantics(
+            header: true,
+            child: Text(
+              _s.homeScreenWidgets,
+              style: AppFonts.onest(
+                size: 18,
+                weight: 700,
+                color: _cs.onSurface,
               ),
-              const SizedBox(width: 11),
-              // Заголовок обязан ужиматься: Unbounded 20 плюс системный шрифт
-              // 1.3 на экране 320 точек вылезал вправо на 88 пикселей
-              // (эмулятор, `wm size 720x1600` + `wm density 360`).
-              Expanded(
-                child: Text(
-                  LocaleService.current.homeScreenWidgets,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: 'Unbounded',
-                    fontSize: 20,
-                    fontWeight: FontWeight.w800,
-                    fontVariations: const [FontVariation('wght', 800)],
-                    letterSpacing: -0.5,
-                    color: _cs.onSurface,
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
-
         if (!isPaired) ...[NotPairedBanner(t: _t), const SizedBox(height: 16)],
 
         ..._sections(cards, isPaired),
@@ -2114,6 +2059,9 @@ class _WidgetScreenState extends State<WidgetScreen>
     // С выбором размера превью и кнопка работают с выбранным вариантом,
     // без него — со старыми параметрами карточки.
     final hasSizes = sizes.isNotEmpty;
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(14) > 18;
     final choiceKey = widgetType ?? qualifiedName;
     final index = hasSizes
         ? (_panels.sizeOf(choiceKey) ?? 0).clamp(0, sizes.length - 1)
@@ -2133,26 +2081,28 @@ class _WidgetScreenState extends State<WidgetScreen>
             behavior: HitTestBehavior.opaque,
             child: Row(
               children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: _cs.primaryContainer,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Center(
-                    child: SvgPicture.string(
-                      svgString,
-                      width: 22,
-                      height: 22,
-                      colorFilter: ColorFilter.mode(
-                        _cs.onPrimaryContainer,
-                        BlendMode.srcIn,
+                if (!compact) ...[
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: _cs.primaryContainer,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Center(
+                      child: SvgPicture.string(
+                        svgString,
+                        width: 22,
+                        height: 22,
+                        colorFilter: ColorFilter.mode(
+                          _cs.onPrimaryContainer,
+                          BlendMode.srcIn,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
+                  const SizedBox(width: 10),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2183,7 +2133,13 @@ class _WidgetScreenState extends State<WidgetScreen>
                 // Чип замка — метка «это по Плюсу» у самой карточки. Стоит
                 // рядом с названием, а не поверх превью: смысл витрины в том,
                 // чтобы виджет было видно.
-                if (locked)
+                if (locked && compact)
+                  Icon(
+                    Icons.lock_rounded,
+                    semanticLabel: 'Togetherly+',
+                    color: _cs.onSurfaceVariant,
+                  )
+                else if (locked)
                   Container(
                     margin: const EdgeInsets.only(left: 8),
                     padding: const EdgeInsets.fromLTRB(8, 4, 10, 4),
@@ -2290,14 +2246,17 @@ class _WidgetScreenState extends State<WidgetScreen>
           // восемь ярких кнопок подряд превращают каталог в рекламный щит.
           if (locked) ...[
             const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              height: 44,
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: double.infinity,
+                minHeight: 48,
+              ),
               child: FilledButton.tonalIcon(
                 onPressed: _openPlusScreen,
                 icon: const Icon(Icons.lock_open_rounded, size: 18),
                 label: Text(
                   _s.plusUnlock,
+                  textAlign: TextAlign.center,
                   style: AppFonts.onest(size: 14, weight: 700),
                 ),
                 // Тональная заливка оставлена намеренно (восемь ярких кнопок
@@ -2311,14 +2270,17 @@ class _WidgetScreenState extends State<WidgetScreen>
           ] else ...[
             if (extraAction != null) ...[
               const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                height: 44,
+              ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: double.infinity,
+                  minHeight: 48,
+                ),
                 child: FilledButton.tonalIcon(
                   onPressed: extraAction.onTap,
                   icon: Icon(extraAction.icon, size: 18),
                   label: Text(
                     extraAction.label,
+                    textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontFamily: 'Onest',
                       fontSize: 14,
@@ -2333,15 +2295,18 @@ class _WidgetScreenState extends State<WidgetScreen>
           ],
           if (!locked && _canPinWidgets) ...[
             const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              height: 44,
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: double.infinity,
+                minHeight: 48,
+              ),
               child: FilledButton.icon(
                 onPressed: () =>
                     _pinWidget(effectiveName, widgetType: widgetType),
                 icon: const Icon(Icons.add_to_home_screen_rounded, size: 18),
                 label: Text(
                   LocaleService.current.addToHomeScreen,
+                  textAlign: TextAlign.center,
                   style: const TextStyle(
                     fontFamily: 'Onest',
                     fontSize: 14,
@@ -2768,34 +2733,15 @@ class _WidgetScreenState extends State<WidgetScreen>
           ),
         ),
         const SizedBox(height: 16),
-        SizedBox(
-          width: double.infinity,
-          height: 48,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [_t.primary.withOpacity(0.92), _t.primary],
-              ),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: ElevatedButton.icon(
-              onPressed: _showPhotoForPartnerSourcePicker,
-              icon: const Icon(Icons.favorite_rounded, size: 18),
-              label: Text(
-                LocaleService.current.selectPhotosForPartner,
-                style: AppFonts.onest(size: 13, weight: 700),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.transparent,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                elevation: 0,
-              ),
-            ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          onPressed: _showPhotoForPartnerSourcePicker,
+          icon: const Icon(Icons.favorite_rounded, size: 18),
+          label: Text(
+            LocaleService.current.selectPhotosForPartner,
+            textAlign: TextAlign.center,
           ),
         ),
         if (mySharedCount > 0) ...[
@@ -3497,8 +3443,12 @@ class _WidgetScreenState extends State<WidgetScreen>
         _buildMyTile(),
         const SizedBox(height: 12),
         _buildPartnerTile(),
-        const SizedBox(height: 12),
-        _buildSettingsSection(),
+        if (_ws.myData != null && !_ws.myData!.isEmpty)
+          TextButton.icon(
+            onPressed: _confirmClearAll,
+            icon: const Icon(Icons.restart_alt_rounded),
+            label: Text(_s.resetWidget),
+          ),
       ],
     );
   }
@@ -3534,25 +3484,28 @@ class _WidgetScreenState extends State<WidgetScreen>
                 ),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.myWidget,
-                    style: AppFonts.onest(
-                      size: 16,
-                      weight: 800,
-                      color: _t.textPrimary,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _s.myWidget,
+                      style: AppFonts.onest(
+                        size: 16,
+                        weight: 800,
+                        color: _t.textPrimary,
+                      ),
                     ),
-                  ),
-                  Text(
-                    _s.tapToEdit,
-                    style: AppFonts.onest(size: 11, color: _t.textMuted),
-                  ),
-                ],
+                    Text(
+                      _s.tapToEdit,
+                      style: AppFonts.onest(
+                        size: 11,
+                        color: _cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              const Spacer(),
-              EditBadge(t: _t),
             ],
           ),
           const SizedBox(height: 16),
@@ -3561,10 +3514,8 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.emoji_emotions_outlined,
-            iconColor: _t.iconMood,
             label: _s.mood,
             value: data.hasMood ? data.localizedMoodLabel : null,
-            valueColor: Colors.white,
             trailing: data.hasMood
                 ? ClipOval(
                     child: MoodImage(
@@ -3586,7 +3537,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.chat_bubble_outline_rounded,
-            iconColor: _t.primary,
             label: _s.status,
             value: data.hasStatus ? data.status : null,
             onTap: () => _showTextEditor(
@@ -3601,7 +3551,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.mail_outline_rounded,
-            iconColor: _t.primary,
             label: _s.message,
             value: data.hasMessage ? '«${data.message}»' : null,
             onTap: () => _showTextEditor(
@@ -3616,7 +3565,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.photo_camera_outlined,
-            iconColor: _t.iconPost,
             label: _s.photo,
             value: data.hasPhoto ? _s.photoUploaded : null,
             // Строка ведёт в выбор нового снимка, а миниатюра — в просмотр
@@ -3683,7 +3631,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           SlotRow(
             cs: _cs,
             icon: Icons.music_note_rounded,
-            iconColor: _t.iconCalendar,
             label: _s.music,
             value: data.hasMusic
                 ? '${data.musicTitle} — ${data.musicArtist}'
@@ -3746,57 +3693,28 @@ class _WidgetScreenState extends State<WidgetScreen>
                     : Icon(Icons.person_rounded, color: _t.textMuted, size: 22),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.widgetOfPartner(partnerName),
-                    style: AppFonts.onest(
-                      size: 16,
-                      weight: 800,
-                      color: _t.textPrimary,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _s.widgetOfPartner(partnerName),
+                      style: AppFonts.onest(
+                        size: 16,
+                        weight: 800,
+                        color: _t.textPrimary,
+                      ),
                     ),
-                  ),
-                  Text(
-                    partner.isEmpty ? _s.emptyYet : _s.updated,
-                    style: AppFonts.onest(size: 11, color: _t.textMuted),
-                  ),
-                ],
-              ),
-              const Spacer(),
-              if (!partner.isEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.green.shade50,
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: Colors.green.shade400,
-                          shape: BoxShape.circle,
-                        ),
+                    Text(
+                      partner.isEmpty ? _s.emptyYet : _s.updated,
+                      style: AppFonts.onest(
+                        size: 11,
+                        color: _cs.onSurfaceVariant,
                       ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Live',
-                        style: AppFonts.onest(
-                          size: 11,
-                          weight: 700,
-                          color: Colors.green.shade600,
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
+              ),
             ],
           ),
           const SizedBox(height: 16),
@@ -3805,10 +3723,8 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.emoji_emotions_outlined,
-            iconColor: _t.iconMood,
             label: _s.mood,
             value: partner.hasMood ? partner.localizedMoodLabel : null,
-            valueColor: Colors.white,
             trailing: partner.hasMood
                 ? ClipOval(
                     child: MoodImage(
@@ -3823,7 +3739,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.chat_bubble_outline_rounded,
-            iconColor: _t.primary,
             label: _s.status,
             value: partner.hasStatus ? partner.status : null,
             onOpen: () => _openPartnerText(
@@ -3836,7 +3751,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.mail_outline_rounded,
-            iconColor: _t.primary,
             label: _s.message,
             value: partner.hasMessage ? '«${partner.message}»' : null,
             onOpen: () => _openPartnerText(
@@ -3850,7 +3764,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.photo_camera_outlined,
-            iconColor: _t.iconPost,
             label: _s.photo,
             value: hasPartnerPhoto ? _s.watchAction : null,
             onOpen: () => openWidgetPhotoView(
@@ -3909,7 +3822,6 @@ class _WidgetScreenState extends State<WidgetScreen>
           ReadonlySlot(
             cs: _cs,
             icon: Icons.music_note_rounded,
-            iconColor: _t.iconCalendar,
             label: _s.music,
             value: partner.hasMusic
                 ? '${partner.musicTitle} — ${partner.musicArtist}'
@@ -3950,81 +3862,6 @@ class _WidgetScreenState extends State<WidgetScreen>
       authorAvatarUrl: _pair.partnerAvatarUrl,
       updatedAt: partner.updatedAt,
       quoted: quoted,
-    );
-  }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // SETTINGS SECTION
-  // ════════════════════════════════════════════════════════════════════════════
-
-  Widget _buildSettingsSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 10),
-          child: Row(
-            children: [
-              Icon(Icons.tune_rounded, size: 16, color: _t.textMuted),
-              const SizedBox(width: 6),
-              Text(
-                _s.widgetSettings,
-                style: AppFonts.onest(
-                  size: 13,
-                  weight: 700,
-                  color: _t.textSecondary,
-                ),
-              ),
-            ],
-          ),
-        ),
-        CatalogGlassCard(
-          cs: _cs,
-          child: Column(
-            children: [
-              SettingToggle(
-                t: _t,
-                icon: Icons.photo_library_outlined,
-                iconColor: _t.iconPost,
-                title: _s.photoToMemoryLane,
-                subtitle: _s.autoSavePhotoToMemories,
-                value: _ws.autoSendPhotoToMemory,
-                onChanged: (v) => _ws.setAutoSendPhotoToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.chat_outlined,
-                iconColor: _t.primary,
-                title: _s.messagestoMemoryLane,
-                subtitle: _s.autoSaveMessages,
-                value: _ws.autoSendMessageToMemory,
-                onChanged: (v) => _ws.setAutoSendMessageToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.music_note_outlined,
-                iconColor: _t.iconCalendar,
-                title: _s.musicToMemoryLane,
-                subtitle: _s.autoSaveTracks,
-                value: _ws.autoSendMusicToMemory,
-                onChanged: (v) => _ws.setAutoSendMusicToMemory(v),
-              ),
-              SettingDivider(t: _t),
-              SettingToggle(
-                t: _t,
-                icon: Icons.calendar_month_outlined,
-                iconColor: _t.iconMood,
-                title: _s.moodToCalendar,
-                subtitle: _s.autoMarkMoodCalendar,
-                value: _ws.autoSendMoodToCalendar,
-                onChanged: (v) => _ws.setAutoSendMoodToCalendar(v),
-              ),
-            ],
-          ),
-        ),
-      ],
     );
   }
 
@@ -4326,108 +4163,22 @@ class _WidgetScreenState extends State<WidgetScreen>
   // ════════════════════════════════════════════════════════════════════════════
 
   // ════════════════════════════════════════════════════════════════════════════
-  // POSTCARD BANNER
+  // DIALOGS / EDITORS
   // ════════════════════════════════════════════════════════════════════════════
 
-  Widget _buildPostcardBanner() {
-    return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => PostcardEditorScreen(
-            userData: widget.userData,
-            pairData: _pair,
-            theme: _t,
-            timerStartDate: _widgetTimer?.startDate,
-          ),
-          settings: const RouteSettings(name: '/postcard_editor'),
+  void _openPostcard() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PostcardEditorScreen(
+          userData: widget.userData,
+          pairData: _pair,
+          theme: _t,
+          timerStartDate: _widgetTimer?.startDate,
         ),
-      ),
-      // Заливка темы, а НЕ `primaryContainer`. У тем, нарисованных руками,
-      // контейнер берётся из `primaryLight` — «чуть тонированного фона», — и на
-      // светлой теме баннер сливался со страницей: контраст 1,00 у Фиолетовой,
-      // 1,04 у Вишнёвой. Замер по всем 25 палитрам в обеих яркостях: заливка
-      // единственная роль, которую видно везде (худший случай 2,05), у
-      // контейнера 1,00, у secondaryContainer 1,05, у surfaceContainerHigh 1,01.
-      child: Builder(
-        builder: (context) {
-          final fill = _t.fillColor;
-          final ink = AppThemes.onColor(fill, mode: _t.brightness);
-          return Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-            decoration: BoxDecoration(
-              color: fill,
-              borderRadius: BorderRadius.circular(30),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: ink.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(17),
-                  ),
-                  child: Center(
-                    child: Icon(Icons.mail_rounded, color: ink, size: 26),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        LocaleService.current.createPostcardTitle,
-                        style: TextStyle(
-                          fontFamily: 'Unbounded',
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                          fontVariations: const [FontVariation('wght', 800)],
-                          color: ink,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        LocaleService.current.createPostcardSubtitle,
-                        style: TextStyle(
-                          fontFamily: 'Onest',
-                          fontVariations: const [FontVariation('wght', 400)],
-                          fontSize: 12.5,
-                          color: ink.withValues(alpha: 0.82),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                // Кружок наоборот: чернила заливкой, стрелка цветом баннера. На
-                // насыщенном фоне `primary` тонул — он и сам тёмный тон акцента.
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(color: ink, shape: BoxShape.circle),
-                  child: Icon(
-                    Icons.arrow_forward_ios_rounded,
-                    color: fill,
-                    size: 15,
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
+        settings: const RouteSettings(name: '/postcard_editor'),
       ),
     );
   }
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // NOT PAIRED PLACEHOLDER
-  // ════════════════════════════════════════════════════════════════════════════
-
-  // ════════════════════════════════════════════════════════════════════════════
-  // DIALOGS / EDITORS
-  // ════════════════════════════════════════════════════════════════════════════
 
   void _showMoodPicker() {
     // Единый общий пикер (с вкладкой «Самочувствие»). setMoodForToday внутри

@@ -2,6 +2,13 @@
 // Почему колонка лежит отдельно — см. `zh.dart`.
 
 const Map<String, String> widgetScreenZh = {
+  'widgetLockScreen': '锁定屏幕',
+  'widgetMine': '我的小组件',
+  'widgetBrowse': '选择小组件',
+  'widgetEmpty': '添加到主屏幕的小组件会显示在这里。',
+  'widgetUnavailable': '无法加载小组件列表。你仍可在“添加”中调整设置。',
+  'widgetAutosave': '自动保存',
+  'widgetInstalled': '在此设备上',
   'loveHintFailTitle': '照片没加载出来',
   'loveHintFailSub': '点一下刷新',
   'loveHintOwnTitle': '添加照片和心情',

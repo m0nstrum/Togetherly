@@ -43,6 +43,7 @@ class WidgetCatalogPanels extends ChangeNotifier {
   /// Раскрыть без запоминания: карточка, открытая тапом по виджету рабочего
   /// стола, — не решение человека о каталоге.
   void open(String key) {
+    if (key == WidgetPanels.pairWidget) _expanded.add(WidgetPanels.sectionPair);
     _expanded.add(key);
     notifyListeners();
   }
@@ -70,7 +71,10 @@ class WidgetCatalogPanels extends ChangeNotifier {
     // Карточку, раскрытую тапом по виджету рабочего стола, не закрываем:
     // человек пришёл сюда именно ради неё.
     _expanded = {
-      ..._expanded.intersection({WidgetPanels.pairWidget}),
+      if (_expanded.contains(WidgetPanels.pairWidget)) ...[
+        WidgetPanels.sectionPair,
+        WidgetPanels.pairWidget,
+      ],
       ...saved,
     };
     notifyListeners();
