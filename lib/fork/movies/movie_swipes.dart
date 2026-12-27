@@ -497,6 +497,9 @@ class _MovieSessionState extends State<_MovieSession> {
               bottom: TabBar(
                 isScrollable: true,
                 tabAlignment: TabAlignment.start,
+                labelPadding: _compact
+                    ? const EdgeInsets.symmetric(horizontal: 6)
+                    : null,
                 tabs: [
                   Tab(
                     key: const ValueKey('movies-deck-tab'),
@@ -556,14 +559,26 @@ class _MovieSessionState extends State<_MovieSession> {
         ),
     ],
   );
-  Widget _deck() {
+  // На коротком экране и над клавиатурой оставляем всё в одной прокрутке.
+  Widget _deck() => LayoutBuilder(
+    builder: (_, box) =>
+        _deckContent(pinVotes: _compact && box.maxHeight >= 320),
+  );
+
+  Widget _deckContent({required bool pinVotes}) {
     final current = _current;
     final movie = current.movie;
     final loading = (_loading && !_readOnce) || (_preparing && movie == null);
     final canAct = !_busy && _held == null && _readOnce;
     final filters = _catalog != null;
     final colors = Theme.of(context).colorScheme;
-    return RefreshIndicator(
+    final votes = movie == null || loading
+        ? null
+        : KeyedSubtree(
+            key: ValueKey(('vote', movie.key)),
+            child: _controls(movie, canAct),
+          );
+    final deck = RefreshIndicator(
       onRefresh: _refresh,
       child: SingleChildScrollView(
         key: const PageStorageKey('movies-deck'),
@@ -596,13 +611,14 @@ class _MovieSessionState extends State<_MovieSession> {
                   ),
                 ],
               ),
-            if (filters && _readOnce && !_compact) ...[
+            if (filters && _readOnce) ...[
               MovieProgressButton(
                 progress: current.progress,
                 categories: _filters,
                 onPressed: canAct ? _chooseFilters : null,
+                compact: _compact,
               ),
-              const SizedBox(height: 10),
+              if (!_compact) const SizedBox(height: 10),
             ],
             if (loading) ...[
               const SizedBox(height: 32),
@@ -659,11 +675,10 @@ class _MovieSessionState extends State<_MovieSession> {
                       : _poster(movie.poster, fit: BoxFit.cover),
                 ),
               ),
-              const SizedBox(height: 16),
-              KeyedSubtree(
-                key: ValueKey(('vote', movie.key)),
-                child: _controls(movie, canAct),
-              ),
+              if (!pinVotes && votes != null) ...[
+                const SizedBox(height: 16),
+                votes,
+              ],
               if (_undo == null && !_busy && _readOnce) ...[
                 const SizedBox(height: 14),
                 Text(
@@ -677,14 +692,6 @@ class _MovieSessionState extends State<_MovieSession> {
                   ),
                 ),
               ],
-            ],
-            if (filters && _readOnce && _compact) ...[
-              MovieProgressButton(
-                progress: current.progress,
-                categories: _filters,
-                onPressed: canAct ? _chooseFilters : null,
-              ),
-              const SizedBox(height: 10),
             ],
             if (_busy)
               const Padding(
@@ -703,6 +710,16 @@ class _MovieSessionState extends State<_MovieSession> {
           ],
         ),
       ),
+    );
+    if (!pinVotes || votes == null) return deck;
+    return Column(
+      children: [
+        Expanded(child: deck),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+          child: votes,
+        ),
+      ],
     );
   }
 

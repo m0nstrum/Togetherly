@@ -320,7 +320,16 @@ void main() {
           dark: landscape,
         );
         await view.capture(t, landscape ? 'movie-landscape' : 'movie-compact');
-        await tap(t, key('filters'));
+        if (!landscape) {
+          for (final name in ['no', 'yes', 'filters']) {
+            final action = key(name);
+            expect(action.hitTestable(), findsOneWidget, reason: name);
+            expect(t.getSize(action).height, greaterThanOrEqualTo(48));
+            expect(t.getSize(action).width, greaterThanOrEqualTo(48));
+          }
+        }
+        await t.tap(key('filters'));
+        await t.pumpAndSettle();
         await view.capture(
           t,
           landscape ? 'movie-options-landscape' : 'movie-options-small',
@@ -332,6 +341,28 @@ void main() {
       },
     );
   }
+  testWidgets('large type keeps both votes available while reading the card', (
+    t,
+  ) async {
+    await open(t, size: const Size(320, 640), scale: 2);
+    final first = title(t);
+    final top = t.getTopLeft(key('card-title')).dy;
+    await t.drag(key('card-title'), const Offset(0, -180));
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(key('card-title')).dy, lessThan(top));
+    expect(repo.writes, 0);
+    expect(key('yes').hitTestable(), findsOneWidget);
+    expect(key('no').hitTestable(), findsOneWidget);
+    await t.tap(key('yes'));
+    await t.pumpAndSettle();
+    expect(repo.writes, 1);
+    expect(title(t), isNot(first));
+    expect(key('card-title').hitTestable(), findsOneWidget);
+    await t.drag(key('card-title'), const Offset(-170, 0));
+    await t.pumpAndSettle();
+    expect(repo.writes, 2);
+  });
+
   testWidgets(
     'a positive or negative catalog vote alone cannot bypass filters or mark search added',
     (t) async {

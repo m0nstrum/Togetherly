@@ -44,11 +44,13 @@ class MovieProgressButton extends StatelessWidget {
     required this.progress,
     required this.categories,
     required this.onPressed,
+    this.compact = false,
   });
 
   final MovieProgress progress;
   final Set<String> categories;
   final VoidCallback? onPressed;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -78,10 +80,15 @@ class MovieProgressButton extends StatelessWidget {
       for (final kind in movieCategories)
         if (categories.contains(kind)) movieKind(kind, plural: true),
     ];
+    final all = categories.length == movieCategories.length;
+    final summary = all
+        ? ruEn('Все форматы', 'All types')
+        : filterNames.join(', ');
 
     return Semantics(
       button: true,
       hint: ruEn('Настроить подборку', 'Adjust recommendations'),
+      value: compact ? title : null,
       child: InkWell(
         key: const ValueKey('movie-filters'),
         onTap: onPressed,
@@ -91,21 +98,26 @@ class MovieProgressButton extends StatelessWidget {
           child: Row(
             children: [
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: text.titleSmall),
-                    const SizedBox(height: 4),
-                    Text(
-                      categories.length == movieCategories.length
-                          ? ruEn('Все форматы', 'All types')
-                          : filterNames.join(', '),
-                      style: text.bodyMedium?.copyWith(
-                        color: colors.onSurfaceVariant,
+                child: compact
+                    ? Text(
+                        all
+                            ? summary
+                            : '${ruEn('Форматы', 'Types')} ${categories.length}/${movieCategories.length}',
+                        style: text.bodyMedium,
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(title, style: text.titleSmall),
+                          const SizedBox(height: 4),
+                          Text(
+                            summary,
+                            style: text.bodyMedium?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
               ),
               const SizedBox(width: 8),
               SizedBox.square(
@@ -143,7 +155,9 @@ Future<Set<String>?> chooseMovieFilters(
               children: [
                 Text(
                   ruEn('Что предлагать?', 'What should we suggest?'),
-                  style: text.headlineSmall,
+                  style: MediaQuery.textScalerOf(context).scale(16) > 22
+                      ? text.titleMedium
+                      : text.headlineSmall,
                 ),
                 const SizedBox(height: 8),
                 Text(
