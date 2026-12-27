@@ -1,12 +1,17 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../fork/e2e/record_codec.dart';
 import '../../fork/realtime/verified_delta.dart';
 import '../../services/catch_up_driver.dart';
 import '../../services/centrifugo_service.dart';
 import '../../services/locale_service.dart';
+import '../../services/pocketbase_service.dart';
 import '../../widgets/app_sheet.dart';
 import 'pet_dialogue.dart';
+import 'pet_care_mode.dart';
+import 'pet_care_effects.dart';
+import 'pet_care_progress.dart';
 import 'pet_home_model.dart';
 import 'pet_home_repository.dart';
 import 'pet_room.dart';
@@ -23,6 +28,7 @@ class PetHomeScreen extends StatelessWidget {
     required this.sharedXp,
     this.repository,
     this.isCurrent,
+    this.identityChanges,
     this.readOnly = false,
   });
   final String groupId, uid;
@@ -32,10 +38,13 @@ class PetHomeScreen extends StatelessWidget {
   final VoidCallback openGallery;
   final int Function() sharedXp;
   final bool Function()? isCurrent;
+  final Listenable? identityChanges;
   final PetHomeRepository? repository;
   @override
   Widget build(BuildContext context) => Theme(
-    data: _homeTheme,
+    data: Theme.of(context).brightness == Brightness.dark
+        ? _nightTheme
+        : _homeTheme,
     child: _PetHomeContent(key: ValueKey('$groupId/$uid'), screen: this),
   );
 }
@@ -55,9 +64,22 @@ final _homeTheme = ThemeData(
     brightness: Brightness.light,
     surface: petCream,
     onSurface: petInk,
-    primary: const Color(0xFF67724E),
+    primary: const Color(0xFF606C46),
   ),
   scaffoldBackgroundColor: petCream,
+);
+
+final _nightTheme = ThemeData(
+  useMaterial3: true,
+  fontFamily: 'Onest',
+  brightness: Brightness.dark,
+  colorScheme: ColorScheme.fromSeed(
+    seedColor: petSage,
+    brightness: Brightness.dark,
+    surface: const Color(0xFF2C241E),
+    onSurface: petCream,
+  ),
+  scaffoldBackgroundColor: const Color(0xFF2C241E),
 );
 
 class _PetHomeScreenState extends State<_PetHomeContent>
@@ -68,8 +90,15 @@ class _PetHomeScreenState extends State<_PetHomeContent>
   final _dialogue = PetDialogue();
   PetHome? _home;
   bool _busy = false, _loading = false, _foreground = true;
+  bool _stale = false, _needsRefresh = false;
+  StreamSubscription<String?>? _auth;
+  ModalRoute<dynamic>? _overlay;
   String? _error, _speech;
   PetCare? _action;
+  PetCareProgress? _care;
+  String? _careError;
+  static const _quickKey = 'pet_home_quick_care';
+  bool _quick = false, _writingPreference = false;
   int _animation = 0, _generation = 0;
   Timer? _bubbleTimer;
 
@@ -82,12 +111,27 @@ class _PetHomeScreenState extends State<_PetHomeContent>
   bool get _english => !LocaleService.instance.isRussian;
   String t(String ru, String en) => _english ? en : ru;
   bool get _current =>
-      _repo.uid() == config.uid && (config.isCurrent?.call() ?? true);
+      !_stale &&
+      config.uid.isNotEmpty &&
+      config.groupId.isNotEmpty &&
+      _repo.uid() == config.uid &&
+      (config.isCurrent?.call() ?? true);
   bool get _canAct => _current && !config.readOnly && !_busy && _home != null;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    config.identityChanges?.addListener(_checkIdentity);
+    if (!_current) {
+      _stale = true;
+      return;
+    }
+    if (config.repository == null) {
+      _auth = PocketBaseService().authChanges.listen((id) {
+        if (id != null && id != config.uid) _invalidate();
+      });
+    }
+    if (!config.readOnly) unawaited(_readQuickChoice());
     unawaited(_refresh(greet: true));
     if (config.repository == null) unawaited(_listen());
     final channel = 'pair:${config.groupId}';
@@ -103,6 +147,61 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     );
   }
 
+  @override
+  void didUpdateWidget(_PetHomeContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (config.identityChanges != oldWidget.screen.identityChanges) {
+      oldWidget.screen.identityChanges?.removeListener(_checkIdentity);
+      config.identityChanges?.addListener(_checkIdentity);
+    }
+    _checkIdentity();
+    if (config.readOnly && _care != null && !_busy) _cancelCare();
+  }
+
+  void _checkIdentity() {
+    if (mounted && !_current) _invalidate();
+  }
+
+  void _invalidate() {
+    if (!mounted || _stale) return;
+    _generation++;
+    _bubbleTimer?.cancel();
+    _catchUp?.dispose();
+    _catchUp = null;
+    _unsubscribe?.call();
+    _unsubscribe = null;
+    final sheet = _overlay;
+    setState(() => _stale = true);
+    // Close only a sheet opened by this home. Never pop an unrelated route.
+    if (sheet != null && sheet.isActive) {
+      sheet.navigator?.removeRoute(sheet);
+    }
+  }
+
+  WidgetBuilder _ownSheet(WidgetBuilder builder) => (context) {
+    final route = ModalRoute.of(context);
+    if (_overlay != route && route != null) {
+      _overlay = route;
+      unawaited(
+        route.popped.then((_) {
+          if (_overlay == route) _overlay = null;
+        }),
+      );
+    }
+    return mounted && _current ? builder(context) : const SizedBox.shrink();
+  };
+
+  bool _warmed = false;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_warmed || config.readOnly) return;
+    _warmed = true;
+    for (final asset in careAssets) {
+      unawaited(precacheImage(careImage(asset), context));
+    }
+  }
+
   Future<void> _listen() async {
     try {
       final unsub = await CentrifugoService.instance.subscribeDelta(
@@ -113,7 +212,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
         },
         match: (r) => r.data['group_id'] == config.groupId,
       );
-      if (!mounted) {
+      if (!mounted || !_current) {
         await unsub();
       } else {
         _unsubscribe = unsub;
@@ -128,6 +227,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     _foreground = state == AppLifecycleState.resumed;
     _visible.add(_foreground);
     if (_foreground) {
+      _checkIdentity();
       unawaited(_refresh());
     } else {
       _bubbleTimer?.cancel();
@@ -143,6 +243,9 @@ class _PetHomeScreenState extends State<_PetHomeContent>
   @override
   void dispose() {
     _generation++;
+    config.identityChanges?.removeListener(_checkIdentity);
+    unawaited(_auth?.cancel());
+    _care?.dispose();
     _bubbleTimer?.cancel();
     _catchUp?.dispose();
     unawaited(_visible.close());
@@ -162,8 +265,19 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     );
   }
 
+  void _flushRefresh() {
+    if (_needsRefresh && _foreground && _current) unawaited(_refresh());
+  }
+
   Future<void> _refresh({bool greet = false}) async {
-    if (_loading || _busy || !_current) return;
+    if (!mounted || !_current || !_foreground) return;
+    // Coalesce bursts, but don't lose a newer partner update that arrived
+    // while an older read or write was still in flight.
+    if (_loading || _busy) {
+      _needsRefresh = true;
+      return;
+    }
+    _needsRefresh = false;
     _loading = true;
     final generation = _generation;
     try {
@@ -174,6 +288,16 @@ class _PetHomeScreenState extends State<_PetHomeContent>
         _home = snapshot.home..creditActivity(config.sharedXp());
         _error = null;
       });
+      final care = _care;
+      if (care != null) {
+        // A dropped write response may be confirmed by a refresh. Never
+        // replace an active gesture with a partner's animation.
+        if (care.complete &&
+            snapshot.home.operations.contains(care.operation)) {
+          _finishCare(care);
+        }
+        return;
+      }
       if (greet) {
         _say('welcome');
       } else if (previous != null &&
@@ -193,6 +317,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     } finally {
       if (mounted && generation == _generation) {
         setState(() => _loading = false);
+        _flushRefresh();
       }
     }
   }
@@ -245,11 +370,12 @@ class _PetHomeScreenState extends State<_PetHomeContent>
   Future<void> _change(
     void Function(PetHome) mutate, {
     String? event,
-    PetCare? action,
+    PetCareProgress? visit,
   }) async {
     if (!_canAct) return;
     setState(() {
       _busy = true;
+      _careError = null;
       _error = null;
     });
     // Invalidate refreshes started before this action, so old GET responses
@@ -260,17 +386,28 @@ class _PetHomeScreenState extends State<_PetHomeContent>
         config.groupId,
         mutate,
         xp: config.sharedXp(),
+        operation: visit?.operation,
       );
       if (!mounted || generation != _generation || !_current) return;
-      setState(() {
-        _home = result.home;
-        _action = action;
-        _animation++;
-      });
-      if (event != null) _say(event);
+      setState(() => _home = result.home);
+      if (visit != null) {
+        _finishCare(visit);
+      } else if (event != null) {
+        setState(() {
+          _action = null;
+          _animation++;
+        });
+        _say(event);
+      }
     } catch (error) {
       if (mounted && generation == _generation) {
-        setState(() => _error = _message(error));
+        setState(() {
+          if (visit != null) {
+            _careError = _message(error);
+          } else {
+            _error = _message(error);
+          }
+        });
       }
     } finally {
       if (mounted && generation == _generation) {
@@ -278,6 +415,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
           _busy = false;
           _loading = false;
         });
+        _flushRefresh();
       }
     }
   }
@@ -291,52 +429,184 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     _say('idle');
   }
 
-  void _care(PetCare care) {
-    final now = DateTime.now().millisecondsSinceEpoch;
+  Future<void> _readQuickChoice() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted && !_writingPreference && prefs.getBool(_quickKey) == true) {
+        setState(() => _quick = true);
+      }
+    } catch (_) {
+      // Defaults to the gesture mode when device preferences are unavailable.
+    }
+  }
+
+  Future<void> _setQuickChoice(bool value) async {
+    if (_writingPreference || !_canAct) return;
+    setState(() {
+      _writingPreference = true;
+      _quick = value;
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setBool(_quickKey, value)) {
+        throw StateError('Preference unavailable');
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _quick = !value;
+          _error = t(
+            'Не удалось сохранить настройку на устройстве.',
+            'Could not save this preference on your device.',
+          );
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _writingPreference = false);
+    }
+  }
+
+  void _startCare(PetCare action, {PetTreat treat = PetTreat.crunchies}) {
+    if (!_canAct || _care != null) return;
+    _bubbleTimer?.cancel();
+    setState(() {
+      _speech = null;
+      _action = null;
+      _careError = null;
+      _care = PetCareProgress(action, treat: treat);
+    });
+    if (_quick) _submitCare();
+  }
+
+  void _cancelCare() {
+    if (_busy || _care == null) return;
+    final visit = _care!;
+    setState(() {
+      _care = null;
+      _careError = null;
+    });
+    visit.dispose();
+  }
+
+  void _finishCare(PetCareProgress visit) {
+    if (_care != visit) return;
+    setState(() {
+      _care = null;
+      _careError = null;
+      _action = visit.care;
+      _animation++;
+    });
+    visit.dispose();
+    _say(visit.care.name);
+  }
+
+  void _submitCare() {
+    final visit = _care;
+    if (visit == null || _busy || !_foreground) return;
+    if (!_canAct) {
+      _checkIdentity();
+      return;
+    }
+    visit.finishNow();
+    final now = visit.at;
+    final actor = config.uid;
     unawaited(
-      _change(
-        (h) => h.careFor(care, config.uid, now),
-        event: care.name,
-        action: care,
-      ),
+      _change((home) {
+        if (!_current || config.readOnly || _care != visit) {
+          throw StateError('Connection changed');
+        }
+        home.careFor(visit.care, actor, now);
+      }, visit: visit),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!_current) {
+      return Scaffold(
+        appBar: AppBar(title: Text(t('Наш дом', 'Our home'))),
+        body: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      t(
+                        'Связь изменилась. Открой дом заново.',
+                        'Connection changed. Open the home again.',
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                  if (Navigator.canPop(context)) ...[
+                    const SizedBox(height: 16),
+                    FilledButton(
+                      onPressed: () => Navigator.maybePop(context),
+                      child: Text(t('Назад', 'Back')),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     final home = _home;
-    return Theme(
-      data: _homeTheme,
+    final visit = _quick && _busy ? null : _care;
+    final cs = Theme.of(context).colorScheme;
+    return PopScope<void>(
+      canPop: visit == null || _busy,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && visit != null) _cancelCare();
+      },
       child: Scaffold(
         appBar: AppBar(
-          backgroundColor: petCream,
-          foregroundColor: petInk,
+          backgroundColor: cs.surface,
+          foregroundColor: cs.onSurface,
+          automaticallyImplyLeading: visit == null || _busy,
           title: Text(
             t('Наш дом', 'Our home'),
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
-          actions: [
-            IconButton(
-              tooltip: t(
-                'Выбрать, нарисовать или загрузить питомца',
-                'Choose, draw or upload a pet',
-              ),
-              onPressed: config.openGallery,
-              icon: const Icon(Icons.photo_library_outlined),
-            ),
-            IconButton(
-              tooltip: t('Обращения питомца', 'Pet names for you'),
-              onPressed: home == null ? null : _roles,
-              icon: const Icon(Icons.tune_rounded),
-            ),
-          ],
+          actions: visit != null
+              ? [
+                  if (!_busy)
+                    TextButton(
+                      onPressed: _cancelCare,
+                      child: Text(
+                        visit.complete
+                            ? t('Закрыть', 'Close')
+                            : t('Отмена', 'Cancel'),
+                      ),
+                    ),
+                ]
+              : [
+                  IconButton(
+                    tooltip: t(
+                      'Выбрать, нарисовать или загрузить питомца',
+                      'Choose, draw or upload a pet',
+                    ),
+                    onPressed: config.openGallery,
+                    icon: const Icon(Icons.photo_library_outlined),
+                  ),
+                  IconButton(
+                    tooltip: t('Обращения питомца', 'Pet names for you'),
+                    onPressed: home == null ? null : _roles,
+                    icon: const Icon(Icons.tune_rounded),
+                  ),
+                ],
         ),
         body: SafeArea(
           child: home == null
               ? Center(
                   child: _error == null
                       ? const CircularProgressIndicator()
-                      : Padding(
+                      : SingleChildScrollView(
                           padding: const EdgeInsets.all(24),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -352,6 +622,17 @@ class _PetHomeScreenState extends State<_PetHomeContent>
                             ],
                           ),
                         ),
+                )
+              : visit != null
+              ? PetCareMode(
+                  key: ObjectKey(visit),
+                  home: home,
+                  pet: config.pet,
+                  progress: visit,
+                  english: _english,
+                  saving: _busy,
+                  error: _careError,
+                  submit: _submitCare,
                 )
               : SingleChildScrollView(
                   child: Center(
@@ -401,9 +682,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
                               child: Text(
                                 _error!,
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: Color(0xFF8B4935),
-                                ),
+                                style: TextStyle(color: cs.error),
                               ),
                             ),
                           Padding(
@@ -411,10 +690,10 @@ class _PetHomeScreenState extends State<_PetHomeContent>
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                const Icon(
+                                Icon(
                                   Icons.auto_awesome_outlined,
                                   size: 18,
-                                  color: petInk,
+                                  color: cs.onSurface,
                                 ),
                                 const SizedBox(width: 6),
                                 Flexible(
@@ -451,9 +730,34 @@ class _PetHomeScreenState extends State<_PetHomeContent>
                                 '${_lastCareLabel(home.lastCare!)} · ${_address(home.lastActor)}',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
-                                  color: petInk.withValues(alpha: .8),
+                                  color: cs.onSurfaceVariant,
                                   fontSize: 13,
                                 ),
+                              ),
+                            ),
+                          if (!config.readOnly)
+                            SwitchListTile.adaptive(
+                              value: _quick,
+                              onChanged: _canAct && !_writingPreference
+                                  ? _setQuickChoice
+                                  : null,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 22,
+                                vertical: 2,
+                              ),
+                              title: Text(
+                                t('Уход одним нажатием', 'One-tap care'),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              subtitle: Text(
+                                t(
+                                  'Пропускать жесты на этом устройстве',
+                                  'Skip gestures on this device',
+                                ),
+                                style: const TextStyle(fontSize: 13),
                               ),
                             ),
                           Padding(
@@ -470,7 +774,7 @@ class _PetHomeScreenState extends State<_PetHomeContent>
                                     ),
                               textAlign: TextAlign.center,
                               style: TextStyle(
-                                color: petInk.withValues(alpha: .8),
+                                color: cs.onSurfaceVariant,
                                 fontSize: 13,
                               ),
                             ),
@@ -501,101 +805,137 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     return _actionButton(
       asset,
       label,
-      _canAct ? () => care == PetCare.feed ? _feed() : _care(care) : null,
+      _canAct
+          ? () => care == PetCare.feed && !_quick ? _feed() : _startCare(care)
+          : null,
     );
   }
 
   Widget _actionButton(String asset, String label, VoidCallback? tap) =>
-      SizedBox(
-        width:
-            MediaQuery.sizeOf(context).width >= 382 &&
-                MediaQuery.textScalerOf(context).scale(13) < 18
-            ? (MediaQuery.sizeOf(context).width.clamp(382, 620) - 64) / 5
-            : 96,
-        child: TextButton(
-          onPressed: tap,
-          style: TextButton.styleFrom(
-            foregroundColor: petInk,
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-          ),
-          child: Column(
-            children: [
-              Container(
-                width: 62,
-                height: 62,
-                padding: const EdgeInsets.all(6),
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Color(0xFFFFF6E6),
-                ),
-                child: Image.asset(
-                  'assets/pet_home/$asset.webp',
-                  excludeFromSemantics: true,
-                ),
+      LayoutBuilder(
+        builder: (context, box) {
+          final width = box.maxWidth;
+          final type = MediaQuery.textScalerOf(context).scale(13);
+          final row = type >= 20 || width < 268;
+          final size = row
+              ? width
+              : type >= 16
+              ? (width - 8) / 2
+              : width >= 350
+              ? (width - 32) / 5
+              : (width - 16) / 3;
+          final icon = Container(
+            width: row ? 52 : 62,
+            height: row ? 52 : 62,
+            padding: const EdgeInsets.all(6),
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              color: Color(0xFFFFF6E6),
+            ),
+            child: Image.asset(
+              'assets/pet_home/$asset.webp',
+              excludeFromSemantics: true,
+              cacheWidth: careAssetWidth,
+            ),
+          );
+          final text = Text(
+            label,
+            textAlign: row ? TextAlign.start : TextAlign.center,
+            style: TextStyle(fontSize: row ? 15 : 13),
+          );
+          return SizedBox(
+            width: size,
+            child: TextButton(
+              onPressed: tap,
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(context).colorScheme.onSurface,
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
               ),
-              const SizedBox(height: 4),
-              if (MediaQuery.textScalerOf(context).scale(13) < 18)
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    softWrap: false,
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                )
-              else
-                Text(
-                  label,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13),
-                ),
-            ],
-          ),
-        ),
+              child: row
+                  ? Row(
+                      children: [
+                        icon,
+                        const SizedBox(width: 16),
+                        Expanded(child: text),
+                      ],
+                    )
+                  : Column(
+                      children: [
+                        icon,
+                        const SizedBox(height: 4),
+                        if (type < 16)
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          )
+                        else
+                          text,
+                      ],
+                    ),
+            ),
+          );
+        },
       );
 
   void _feed() {
     showModalSheet<void>(
       context: context,
-      backgroundColor: petCream,
-      builder: (sheet) => Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              t('Чем угостим?', 'A little treat?'),
-              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              t(
-                'Любое угощение — просто радость. Обязательного рациона нет.',
-                'Every treat is just for joy. No required diet.',
-              ),
-            ),
-            const SizedBox(height: 12),
-            for (final treat in [
-              ('bowl', t('Хрустяшки', 'Crunchies')),
-              ('strawberry', t('Ягодка', 'A berry')),
-            ])
-              ListTile(
-                leading: Image.asset(
-                  'assets/pet_home/${treat.$1}.webp',
-                  width: 56,
-                  height: 56,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      isScrollControlled: true,
+      builder: _ownSheet(
+        (sheet) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  t('Чем угостим?', 'A little treat?'),
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-                minTileHeight: 72,
-                title: Text(treat.$2),
-                trailing: const Icon(Icons.favorite_outline),
-                onTap: () {
-                  Navigator.pop(sheet);
-                  _care(PetCare.feed);
-                },
-              ),
-          ],
+                const SizedBox(height: 8),
+                Text(
+                  t(
+                    'Любое угощение — просто радость. Обязательного рациона нет.',
+                    'Every treat is just for joy. No required diet.',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                for (final treat in [
+                  ('bowl', t('Хрустяшки', 'Crunchies')),
+                  ('strawberry', t('Ягодка', 'A berry')),
+                ])
+                  ListTile(
+                    leading: Image.asset(
+                      'assets/pet_home/${treat.$1}.webp',
+                      width: 56,
+                      height: 56,
+                    ),
+                    minTileHeight: 72,
+                    title: Text(treat.$2),
+                    trailing: const Icon(Icons.favorite_outline),
+                    onTap: () {
+                      Navigator.pop(sheet);
+                      _startCare(
+                        PetCare.feed,
+                        treat: treat.$1 == 'strawberry'
+                            ? PetTreat.berry
+                            : PetTreat.crunchies,
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -603,20 +943,22 @@ class _PetHomeScreenState extends State<_PetHomeContent>
 
   void _aboutCredit() => showDialog<void>(
     context: context,
-    builder: (c) => AlertDialog(
-      title: Text(t('Очки уюта', 'Cozy points')),
-      content: Text(
-        t(
-          '40 очков — подарок на новоселье. За первое кормление, мытьё, игру и ласку — по 5. Следующие постоянные награды: 5, 20, 50 и 100 занятий каждого вида. Каждые 50 очков общего опыта добавляют ещё 5 очков уюта.\n\nДневной нормы нет. Очки и покупки не сгорают, уход бесплатный. Купленный предмет доступен всем в этой связи.',
-          '40 points are a housewarming gift. First feed, wash, play and stroke each earn 5. More permanent milestones at 5, 20, 50 and 100 of each activity. Every 50 shared XP adds 5 cozy points.\n\nNo daily quota. Points and purchases never expire. Care is free. Purchased items belong to everyone in this connection.',
+    builder: _ownSheet(
+      (c) => AlertDialog(
+        title: Text(t('Очки уюта', 'Cozy points')),
+        content: Text(
+          t(
+            '40 очков — подарок на новоселье. За первое кормление, мытьё, игру и ласку — по 5. Следующие постоянные награды: 5, 20, 50 и 100 занятий каждого вида. Каждые 50 очков общего опыта добавляют ещё 5 очков уюта.\n\nДневной нормы нет. Очки и покупки не сгорают, уход бесплатный. Купленный предмет доступен всем в этой связи.',
+            '40 points are a housewarming gift. First feed, wash, play and stroke each earn 5. More permanent milestones at 5, 20, 50 and 100 of each activity. Every 50 shared XP adds 5 cozy points.\n\nNo daily quota. Points and purchases never expire. Care is free. Purchased items belong to everyone in this connection.',
+          ),
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: Text(t('Понятно', 'Got it')),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(c),
-          child: Text(t('Понятно', 'Got it')),
-        ),
-      ],
     ),
   );
 
@@ -624,34 +966,37 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     showModalSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: petCream,
-      builder: (sheet) => StatefulBuilder(
-        builder: (sheet, update) => DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: .72,
-          minChildSize: .4,
-          maxChildSize: .95,
-          builder: (context, scroll) => ListView(
-            controller: scroll,
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
-            children: [
-              Text(
-                t('Обустроим дом', 'Make it home'),
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w700,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      builder: _ownSheet(
+        (sheet) => StatefulBuilder(
+          builder: (sheet, update) => DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: .72,
+            minChildSize: .4,
+            maxChildSize: .95,
+            builder: (context, scroll) => ListView(
+              controller: scroll,
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+              children: [
+                Text(
+                  t('Обустроим дом', 'Make it home'),
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                t(
-                  '${_home!.balance} очков уюта · покупки общие',
-                  '${_home!.balance} cozy points · shared purchases',
+                const SizedBox(height: 8),
+                Text(
+                  t(
+                    '${_home!.balance} очков уюта · покупки общие',
+                    '${_home!.balance} cozy points · shared purchases',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              for (final item in petItems) _furnitureTile(item, sheet, update),
-            ],
+                const SizedBox(height: 12),
+                for (final item in petItems)
+                  _furnitureTile(item, sheet, update),
+              ],
+            ),
           ),
         ),
       ),
@@ -737,82 +1082,86 @@ class _PetHomeScreenState extends State<_PetHomeContent>
     final text = TextEditingController(text: current.custom);
     final selected = await showDialog<PetRole>(
       context: context,
-      builder: (dialog) => StatefulBuilder(
-        builder: (dialog, update) => AlertDialog(
-          scrollable: true,
-          title: Text(t('Как тебя называть?', 'What should I call you?')),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                config.family
-                    ? t(
-                        'Можно выбрать семейное обращение или своё имя. Каждый выбирает за себя.',
-                        'Choose a family role or your name. Everyone chooses their own.',
-                      )
-                    : t(
-                        'Для вашей компании подойдут имена и прозвища.',
-                        'Names and nicknames suit your group.',
-                      ),
-              ),
-              const SizedBox(height: 12),
-              RadioGroup<String>(
-                groupValue: kind,
-                onChanged: (value) {
-                  if (!config.readOnly && value != null) {
-                    update(() => kind = value);
-                  }
-                },
-                child: Column(
-                  children: [
-                    for (final choice in [
-                      if (config.family) 'mom',
-                      if (config.family) 'dad',
-                      'name',
-                      'custom',
-                    ])
-                      RadioListTile<String>(
-                        title: Text(switch (choice) {
-                          'mom' => t('Мама', 'Mom'),
-                          'dad' => t('Папа', 'Dad'),
-                          'name' => t(
-                            'Моё имя: ${config.names[config.uid] ?? ''}',
-                            'My name: ${config.names[config.uid] ?? ''}',
-                          ),
-                          _ => t('Своё обращение', 'Custom name'),
-                        }),
-                        value: choice,
-                        enabled: !config.readOnly,
-                      ),
-                  ],
+      builder: _ownSheet(
+        (dialog) => StatefulBuilder(
+          builder: (dialog, update) => AlertDialog(
+            scrollable: true,
+            title: Text(t('Как тебя называть?', 'What should I call you?')),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  config.family
+                      ? t(
+                          'Можно выбрать семейное обращение или своё имя. Каждый выбирает за себя.',
+                          'Choose a family role or your name. Everyone chooses their own.',
+                        )
+                      : t(
+                          'Для вашей компании подойдут имена и прозвища.',
+                          'Names and nicknames suit your group.',
+                        ),
                 ),
-              ),
-              if (kind == 'custom')
-                TextField(
-                  controller: text,
-                  maxLength: 40,
-                  decoration: InputDecoration(
-                    labelText: t('Обращение', 'Name'),
+                const SizedBox(height: 12),
+                RadioGroup<String>(
+                  groupValue: kind,
+                  onChanged: (value) {
+                    if (!config.readOnly && value != null) {
+                      update(() => kind = value);
+                    }
+                  },
+                  child: Column(
+                    children: [
+                      for (final choice in [
+                        if (config.family) 'mom',
+                        if (config.family) 'dad',
+                        'name',
+                        'custom',
+                      ])
+                        RadioListTile<String>(
+                          title: Text(switch (choice) {
+                            'mom' => t('Мама', 'Mom'),
+                            'dad' => t('Папа', 'Dad'),
+                            'name' => t(
+                              'Моё имя: ${config.names[config.uid] ?? ''}',
+                              'My name: ${config.names[config.uid] ?? ''}',
+                            ),
+                            _ => t('Своё обращение', 'Custom name'),
+                          }),
+                          value: choice,
+                          enabled: !config.readOnly,
+                        ),
+                    ],
                   ),
                 ),
+                if (kind == 'custom')
+                  TextField(
+                    controller: text,
+                    maxLength: 40,
+                    decoration: InputDecoration(
+                      labelText: t('Обращение', 'Name'),
+                    ),
+                  ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: Text(t('Отмена', 'Cancel')),
+              ),
+              FilledButton(
+                onPressed: config.readOnly
+                    ? null
+                    : () {
+                        if (kind == 'custom' && text.text.trim().isEmpty) {
+                          return;
+                        }
+                        Navigator.pop(dialog, PetRole(kind, text.text.trim()));
+                      },
+                child: Text(t('Сохранить', 'Save')),
+              ),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialog),
-              child: Text(t('Отмена', 'Cancel')),
-            ),
-            FilledButton(
-              onPressed: config.readOnly
-                  ? null
-                  : () {
-                      if (kind == 'custom' && text.text.trim().isEmpty) return;
-                      Navigator.pop(dialog, PetRole(kind, text.text.trim()));
-                    },
-              child: Text(t('Сохранить', 'Save')),
-            ),
-          ],
         ),
       ),
     );

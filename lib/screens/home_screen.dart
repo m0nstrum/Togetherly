@@ -1118,6 +1118,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           openGallery: () => _openMascotGallery(fromHome: true),
           sharedXp: () => _mascotService.state.xp,
+          identityChanges: _pairData,
           isCurrent: () => mounted && _pairData.pairId == group,
         ),
       ),
