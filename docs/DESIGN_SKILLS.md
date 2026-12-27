@@ -14,7 +14,7 @@
 | Источник и ревизия | Что включено | Назначение |
 |---|---|---|
 | [RubenGlez/mobile-design](https://github.com/RubenGlez/mobile-design/tree/fac8ab400594e278c1580e8e8e8c7deece1f161a) | `mobile-design`, 19 справочных файлов | Продуктовый сценарий, Android и iOS, структура экрана, дизайн-система, состояния, доступность, критика и упрощение |
-| [emilkowalski/skill](https://github.com/emilkowalski/skill/tree/3ee2f065beba5b627beba0217d79d17b9c2a8423/skills) | `gestures`, `emil-design-eng`, `choreograph` с их рецептами и техниками | Управление пальцем, отклик элемента и согласование нескольких анимаций |
+| [emilkowalski/skills](https://github.com/emilkowalski/skills/tree/3ee2f065beba5b627beba0217d79d17b9c2a8423/skills) | `gestures`, `emil-design-eng`, `choreograph` с их рецептами и техниками | Управление пальцем, отклик элемента и согласование нескольких анимаций |
 | [devanshudesai/agent-skills](https://github.com/devanshudesai/agent-skills/tree/1414320abd44dd15a19528b1074d0e834aae9c71/skills/design-audit) | `design-audit`, метаданные, 5 справочных файлов | Независимая оценка по 15 критериям и приоритеты исправлений |
 
 В `mobile-design/references/source-map.md` ссылка на историю исследования
